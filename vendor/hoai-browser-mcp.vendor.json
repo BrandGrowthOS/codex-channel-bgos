@@ -1,14 +1,14 @@
 {
   "file": "vendor/hoai-browser-mcp.mjs",
   "source": "BGOS: frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs",
-  "sha256": "4969259ac573f66e16e18837e9d9d4558d543393b614c415245cc234b22c6013",
-  "vendoredAt": "2026-11-27",
-  "why": "Byte-identical copy of the BGOS shim at sourceCommit (BGOS PR #6039, fix/browser-busy-retry) and of bgos-claude-plugin 0.90.32 (pluginRef): the fill-only shim (28b9fc68) plus the busy browser handling. A managed browser that is still busy with an earlier command is retried with a bounded backoff under the same request id, on a call and while connecting (HOAI_BUSY_RETRY_MS, default 15 s, 0 turns it off), then answered as browser_runtime_busy, which says nothing ran and the call can be tried again; one shim sends one command at a time to one profile. Managed profile routing stays opt-in through the paired launcher.",
+  "sha256": "59df48d7cbf3920c126f28d9943b955032a3699222481788074d7637c7bc7f78",
+  "vendoredAt": "2026-12-02",
+  "why": "Byte-identical copy of the BGOS shim at sourceCommit (BGOS PR #6639) and of bgos-claude-plugin 0.91.8 (pluginRef): the fill-only shim and the busy browser handling of the previous copy, plus ask once and wait. One hoai_browser_wait_gate call from the agent now stays open while the owner decides: when the desktop answers that the request is still waiting (gate_parked, once per attach window), the shim asks again under a fresh request id instead of handing that answer back, so the agent is woken once, by the owner's answer. The hold ends at HOAI_GATE_WAIT_HOLD_MS (default 35 minutes; 0 turns it off and hands every gate_parked back as before). A cancel of that one call withdraws the request, even when it lands as the desktop's still waiting answer is on its way back, so a later Allow runs nothing. The held wait runs beside the request queue, so a ping or another call is never held behind it. Managed profile routing stays opt-in through the paired launcher.",
   "howToUpdate": "docs/vendoring-the-hoai-browser-shim.md",
   "pluginRepository": "BrandGrowthOS/bgos-claude-plugin",
-  "pluginRef": "ee1c33a3148883ca582f604863f08c2177924c23",
+  "pluginRef": "ac941b28e677e2506f2081c074e9b633f67937c6",
   "pluginPath": "bin/hoai-browser-mcp.mjs",
   "crossTreeCheck": "HOAI_BROWSER_SHIM_SOURCE=<path to the BGOS shim> npx vitest run test/browser-shim-vendor.spec.ts",
   "alsoVendoredBy": "bgos-claude-plugin: bin/hoai-browser-mcp.mjs (same bytes, same pin)",
-  "sourceCommit": "41b567e66ee73a593629eec2226ab12ad56b9fc8"
+  "sourceCommit": "fb28668bffbfb8264655df196c9e7c971963fb4e"
 }
