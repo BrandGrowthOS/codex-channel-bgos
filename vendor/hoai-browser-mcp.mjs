@@ -135,7 +135,10 @@ const PROFILE_CODE = /^browser_profile_[a-z0-9_]{1,80}$/;
 const PROFILE_OLDER_ROUTE = "Your browser's managed profile refused this call on the route it came by, and it may still have run; check the page with browser_snapshot before you repeat it, and ask your owner to open your browser in HOAI if this keeps happening.";
 const PROFILE_REFUSAL_TEXT = {
   browser_profile_setup_required: "Your owner has not set up your browser yet; a Set up card is in your chat.",
-  browser_profile_restart_review_required: "Your browser is closed and your owner needs to open it once in HOAI before you can use it again.",
+  // BGOS lane browserpolish2, case 5: no agent route reopens a stopped browser, so the words name the owner's one tap
+  // (Open on the last browser card) and keep round 1's hold (an owner's Stop is waited out, never asked around).
+  // Lane browserpolish3, item 3: that Open brings the agent's pages back (desktop-host.js _bringPagesBackForOwner).
+  browser_profile_restart_review_required: "Your browser is closed, so nothing ran; ask your owner to press Open on your last browser card in their chat with you, and the pages you had open come back as you left them, or to open your browser in HOAI, then try again; if they stopped you, that card has no Open, so wait until they let you browse again, and only their own open of your browser in the browser panel of their app brings your pages back.",
   browser_profile_recovery_required: "Your browser needs your owner to look at it in HOAI before it can open again, so nothing ran.",
   browser_profile_outcome_unknown: "HOAI could not confirm your browser's last change, so your owner needs to check your browser in HOAI before you use it again.",
   browser_profile_return_pending: "Your browser is still moving back from another computer, so try again in a few minutes.",
