@@ -15,7 +15,10 @@
 //            backend to that app and back (docs/superpowers/plans/
 //            2026-09-12-agent-browser-relay.md).
 //   offline  one honest tool, hoai_browser_status, whose text says which of
-//            the two doors is missing.
+//            the two doors is missing. When only the managed browser's own
+//            state refuses (closed, on a desktop app that is reachable), the
+//            client keeps the relay tools it last held, and each call answers
+//            the state.
 //
 // Whenever the mode changes the shim sends notifications/tools/list_changed,
 // so clients that honour it refresh the tool list; while relay credentials
@@ -258,6 +261,10 @@ let upstream = null; // local: { url, token, sessionId, initialized, instruction
 const relayConnections = new Map(); // actor/chat/session clientId -> initialized relay
 const profileScopes = new Map(); // verified client -> current exact authority
 const managedNamespaces = new Set(); // No fallback after this process saw a namespace.
+// The last relay tool list each verified client was served. While its managed browser is closed on a desktop app that
+// is reachable, tools/list answers this list (mission 450 goal 2): the agent's own close no longer takes its tools away
+// until a status call, and every call still resolves fresh, so a call on the closed browser is refused as before.
+const relayToolLists = new Map();
 let clientInfo = null;
 let clientProtocol = PROTOCOL_VERSION;
 let initSeq = 0;
@@ -1092,7 +1099,9 @@ async function handle(msg, entry) {
   if (method === "ping") return reply({});
   if (method === "tools/list") {
     const r = await resolveRequestMode();
-    if (r.mode === "offline") return reply({ tools: [r.refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL] });
+    // Offline only because of the managed browser's own state (refusal.profile; a desktop app the probe says is not
+    // running gave no refusal) keeps the tools this client last held, so a reopened browser needs no list change.
+    if (r.mode === "offline") return reply({ tools: r.refusal?.profile ? relayToolLists.get(relayClientId(context)) || [PROFILE_REFUSED_TOOL] : [OFFLINE_TOOL] });
     if (r.mode === "local") {
       const res = await localRequest({ jsonrpc: "2.0", id, method, params: params || {} }, r.up);
       if (!res?.payload) {
@@ -1107,7 +1116,13 @@ async function handle(msg, entry) {
       if (!relayConnections.has(relayClientId(context))) setMode("offline");
       return reply({ tools: [OFFLINE_TOOL] });
     }
-    return send({ ...withoutProfileTools(res.message, "relay"), id });
+    const served = withoutProfileTools(res.message, "relay");
+    if (Array.isArray(served.result?.tools)) {
+      const clientId = relayClientId(context);
+      relayToolLists.delete(clientId); relayToolLists.set(clientId, served.result.tools);
+      while (relayToolLists.size > 32) relayToolLists.delete(relayToolLists.keys().next().value);
+    }
+    return send({ ...served, id });
   }
   if (method === "tools/call") {
     if (refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
