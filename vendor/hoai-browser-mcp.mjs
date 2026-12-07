@@ -15,7 +15,10 @@
 //            backend to that app and back (docs/superpowers/plans/
 //            2026-09-12-agent-browser-relay.md).
 //   offline  one honest tool, hoai_browser_status, whose text says which of
-//            the two doors is missing.
+//            the two doors is missing. When only the managed browser's own
+//            state refuses (closed, on a desktop app that is reachable), the
+//            client keeps the relay tools it last held, and each call answers
+//            the state.
 //
 // Whenever the mode changes the shim sends notifications/tools/list_changed,
 // so clients that honour it refresh the tool list; while relay credentials
@@ -149,7 +152,7 @@ const PROFILE_REFUSAL_TEXT = {
   browser_profile_managed: PROFILE_OLDER_ROUTE,
   browser_profile_unavailable: "Your browser could not be reached through HOAI just now, so nothing ran; try again in a moment, and if it repeats ask your owner to open your browser in HOAI.",
   browser_profile_unconfirmed: "Your browser did not confirm this action, so it may have run; check the page with browser_snapshot before you repeat it.",
-  browser_profile_storage_full: "Your browser's storage in HOAI is full, so nothing new was saved or opened; ask your owner to free space for it in HOAI.",
+  browser_profile_storage_full: "Your browser's storage in HOAI is full, so nothing new was saved or opened: ask your owner to open this browser in Home of Agents; that clears old saves.",
   browser_profile_close_blocked: "Your browser could not close cleanly yet, so it is still open; try closing it again in a moment.",
   browser_profile_transition_absent: "HOAI could not find your browser's move between computers, so your owner needs to open your browser in HOAI to finish it.",
   // The backend's pre-dispatch browser_profile_writer_offline while the probe says a desktop app IS online (a relaunch
@@ -258,6 +261,10 @@ let upstream = null; // local: { url, token, sessionId, initialized, instruction
 const relayConnections = new Map(); // actor/chat/session clientId -> initialized relay
 const profileScopes = new Map(); // verified client -> current exact authority
 const managedNamespaces = new Set(); // No fallback after this process saw a namespace.
+// The last relay tool list each verified client was served. While its managed browser is closed on a desktop app that
+// is reachable, tools/list answers this list (mission 450 goal 2): the agent's own close no longer takes its tools away
+// until a status call, and every call still resolves fresh, so a call on the closed browser is refused as before.
+const relayToolLists = new Map();
 let clientInfo = null;
 let clientProtocol = PROTOCOL_VERSION;
 let initSeq = 0;
@@ -771,10 +778,13 @@ async function ensureRelay(context) {
     relayConnections.delete(clientId);
     // A managed profile that is not active says nothing about whether the desktop app runs, so the probe is asked
     // once: with the app closed (online false, or no payload) the agent hears it is not running, as before the app
-    // ever ran. An online answer, or a probe that failed, keeps the state's own sentence.
+    // ever ran. An online answer, or a probe that failed, keeps the state's own sentence. Only the online answer
+    // marks the refusal held (review RVQUITSTART2 F3): the browser was reached, so tools/list may keep the client's
+    // last tools. A /resolve that itself failed (no state) never asked the probe, so its refusal is not held.
     if (profile.state) {
       const host = await relayHostOnline(context);
       if (!host || (!host.failed && !host.online)) return { relay: null, refusal: null };
+      if (host.online === true) return { relay: null, refusal: { ...profile.failed, held: true } };
     }
     return { relay: null, refusal: profile.failed };
   }
@@ -787,7 +797,8 @@ async function ensureRelay(context) {
   // A profile refusal is said as itself (its code and sentence), never as a connection that could not be set up; a
   // host that is not running (the relay's host_offline, the backend's browser_profile_writer_offline) is offline mode.
   // A browser still busy after its retries is said as itself too: the connection was fine, the browser was busy.
-  if (!init.ok) return { relay: null, refusal: hostAbsent(init) ? null : init.profile || init.busy ? { code: init.code, profile: true, text: init.text } : connectRefusal(init) };
+  // Both come from a host that was online, so they are held (tools/list keeps the client's last tools).
+  if (!init.ok) return { relay: null, refusal: hostAbsent(init) ? null : init.profile || init.busy ? { code: init.code, profile: true, held: true, text: init.text } : connectRefusal(init) };
   if (init.message && init.message.error) return { relay: null, refusal: connectRefusal({ code: "host_init_error", hostError: init.message.error.message || JSON.stringify(init.message.error) }) };
   if (!init.message) return { relay: null, refusal: null };
   await relaySend({ jsonrpc: "2.0", method: "notifications/initialized" }, undefined, context).catch(() => {});
@@ -1092,7 +1103,11 @@ async function handle(msg, entry) {
   if (method === "ping") return reply({});
   if (method === "tools/list") {
     const r = await resolveRequestMode();
-    if (r.mode === "offline") return reply({ tools: [r.refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL] });
+    // Offline only because of the managed browser's own state on a browser that was reached (refusal.held: the host
+    // probe said online, or the host answered the initialize; a desktop app the probe says is not running gave no
+    // refusal) keeps the tools this client last held, so a reopened browser needs no list change. Any other profile
+    // refusal, a /resolve that itself failed included (review RVQUITSTART2 F3), is the status tool alone.
+    if (r.mode === "offline") return reply({ tools: r.refusal?.held ? relayToolLists.get(relayClientId(context)) || [PROFILE_REFUSED_TOOL] : [r.refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL] });
     if (r.mode === "local") {
       const res = await localRequest({ jsonrpc: "2.0", id, method, params: params || {} }, r.up);
       if (!res?.payload) {
@@ -1107,7 +1122,13 @@ async function handle(msg, entry) {
       if (!relayConnections.has(relayClientId(context))) setMode("offline");
       return reply({ tools: [OFFLINE_TOOL] });
     }
-    return send({ ...withoutProfileTools(res.message, "relay"), id });
+    const served = withoutProfileTools(res.message, "relay");
+    if (Array.isArray(served.result?.tools)) {
+      const clientId = relayClientId(context);
+      relayToolLists.delete(clientId); relayToolLists.set(clientId, served.result.tools);
+      while (relayToolLists.size > 32) relayToolLists.delete(relayToolLists.keys().next().value);
+    }
+    return send({ ...served, id });
   }
   if (method === "tools/call") {
     if (refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
