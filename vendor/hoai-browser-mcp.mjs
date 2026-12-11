@@ -137,7 +137,7 @@ const PROFILE_CODE = /^browser_profile_[a-z0-9_]{1,80}$/;
 // done), so its words are true either way and never invite a blind repeat.
 const PROFILE_OLDER_ROUTE = "Your browser's managed profile refused this call on the route it came by, and it may still have run; check the page with browser_snapshot before you repeat it, and ask your owner to open your browser in HOAI if this keeps happening.";
 const PROFILE_REFUSAL_TEXT = {
-  browser_profile_setup_required: "Your owner has not set up your browser yet; a Set up card is in your chat.",
+  browser_profile_setup_required: "Ask your owner to open your browser card on the computer they are using and press Use it here for an unused browser set up elsewhere, or Set up for a new browser.",
   // BGOS lane browserpolish2, case 5: no agent route reopens a stopped browser, so the words name the owner's one tap
   // (Open on the last browser card) and keep round 1's hold (an owner's Stop is waited out, never asked around).
   // Lane browserpolish3, item 3: that Open brings the agent's pages back (desktop-host.js _bringPagesBackForOwner).
@@ -210,6 +210,9 @@ function profileCodeOf(payload) {
 
 /** "<code>: <sentence>". On a share recipient's turn the browser is theirs, so the sentence names them, not the owner. */
 function profileLine(code, context) {
+  if (context?.recipient && code === "browser_profile_setup_required") {
+    return `${code}: The browser for the person you act for needs setup before you can open it.`;
+  }
   const sentence = Object.hasOwn(PROFILE_REFUSAL_TEXT, code) ? PROFILE_REFUSAL_TEXT[code] : PROFILE_UNKNOWN_TEXT;
   const words = context?.recipient ? sentence.replace(/\bYour owner\b/g, "The person you act for").replace(/\byour owner\b/g, "the person you act for") : sentence;
   return `${code}: ${words}`;
