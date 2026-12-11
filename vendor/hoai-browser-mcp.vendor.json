@@ -1,14 +1,14 @@
 {
   "file": "vendor/hoai-browser-mcp.mjs",
   "source": "BGOS: frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs",
-  "sha256": "f3014c489ce7e4d9529a5ec791518124b2e30581cbb46ff30214eed056c8fab1",
-  "vendoredAt": "2026-12-11",
-  "why": "After the desktop rejects an expired session, the shim reconnects to list browser tools. It reports an interrupted action or wait so the agent can check the page before trying again. Only discovery is retried. A late reply from the old session leaves the new session usable.",
+  "sha256": "f43abe75fbcc3d0bd1a091f832c0161facf298d734a595254d302aad9d921f0f",
+  "vendoredAt": "2026-12-12",
+  "why": "The setup message tells the owner to choose Use it here for an unused browser set up on another computer or Set up for a new browser. A share recipient gets a separate message that their browser needs setup.",
   "howToUpdate": "docs/vendoring-the-hoai-browser-shim.md",
   "pluginRepository": "BrandGrowthOS/bgos-claude-plugin",
-  "pluginRef": "0e50835100376a82c73250bab52166579dd5c658",
+  "pluginRef": "864cebad492bbd970c7b5b48b5e7b51a40d01dcb",
   "pluginPath": "bin/hoai-browser-mcp.mjs",
   "crossTreeCheck": "HOAI_BROWSER_SHIM_SOURCE=<path to the BGOS shim> npx vitest run test/browser-shim-vendor.spec.ts",
   "alsoVendoredBy": "bgos-claude-plugin: bin/hoai-browser-mcp.mjs (same bytes, same pin)",
-  "sourceCommit": "00d44bd04378afb52eec5dae5da91bd68d54ae37"
+  "sourceCommit": "9110c18b54201d85a6160e194e154ad78a43bfdd"
 }
