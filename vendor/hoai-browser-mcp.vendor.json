@@ -1,14 +1,14 @@
 {
   "file": "vendor/hoai-browser-mcp.mjs",
   "source": "BGOS: frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs",
-  "sha256": "f43abe75fbcc3d0bd1a091f832c0161facf298d734a595254d302aad9d921f0f",
+  "sha256": "94985d4c2492805a5b277cf3e72bfa4ca89c6c54e03eccf3720e2ba9c341333f",
   "vendoredAt": "2026-12-12",
-  "why": "The setup message tells the owner to choose Use it here for an unused browser set up on another computer or Set up for a new browser. A share recipient gets a separate message that their browser needs setup.",
+  "why": "When a browser is closed, the first relay reply now says whose computer needs attention. If the owner is away, the agent asks them to unlock it and bring Home of Agents to the front. A call that was already sent still carries a warning to check the page before trying again.",
   "howToUpdate": "docs/vendoring-the-hoai-browser-shim.md",
   "pluginRepository": "BrandGrowthOS/bgos-claude-plugin",
-  "pluginRef": "864cebad492bbd970c7b5b48b5e7b51a40d01dcb",
+  "pluginRef": "4d0c399559266d288fd04a63ff57d84966c889da",
   "pluginPath": "bin/hoai-browser-mcp.mjs",
   "crossTreeCheck": "HOAI_BROWSER_SHIM_SOURCE=<path to the BGOS shim> npx vitest run test/browser-shim-vendor.spec.ts",
   "alsoVendoredBy": "bgos-claude-plugin: bin/hoai-browser-mcp.mjs (same bytes, same pin)",
-  "sourceCommit": "9110c18b54201d85a6160e194e154ad78a43bfdd"
+  "sourceCommit": "7910f060a8f28c546d303818f38e1baee9ba2244"
 }

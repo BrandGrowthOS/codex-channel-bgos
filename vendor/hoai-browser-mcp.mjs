@@ -148,6 +148,7 @@ const PROFILE_REFUSAL_TEXT = {
   browser_profile_active_elsewhere: "Your browser is open on another computer right now, so it can only be used there until it is closed.",
   browser_profile_stopped_local_only: "Your browser closed but HOAI has not confirmed its last save yet, so your owner needs to open HOAI on that computer before you can use it.",
   browser_profile_closing: "Your browser is closing and saving right now, so try again in a minute.",
+  browser_profile_owner_away: "Ask your owner to unlock the computer and bring Home of Agents to the front before you reopen your browser.",
   browser_profile_authority_required: PROFILE_OLDER_ROUTE,
   browser_profile_managed: PROFILE_OLDER_ROUTE,
   browser_profile_unavailable: "Your browser could not be reached through HOAI just now, so nothing ran; try again in a moment, and if it repeats ask your owner to open your browser in HOAI.",
@@ -643,7 +644,23 @@ function relaySuffix(code, payload, retryAfter, saidAbout = "") {
   return text;
 }
 
-function relayErrorText(code, status, payload, retryAfter, context) {
+// This standalone shim also ships in two plugins. The refusal tests send the
+// backend's actual owner and recipient sentences through its stdio entry point.
+const LEGACY_NOT_OPEN_SENTENCES = new Set([
+  "This agent's browser profile is set up in Home of Agents but is not open on a connected computer, so the call was refused. This does not mean the desktop app is closed. Ask your owner to open this agent's browser in Home of Agents, then try again",
+  "The browser profile of the person you are acting for is set up in Home of Agents but is not open on a connected computer of theirs, so the call was refused. This does not mean the desktop app is closed. Ask them to open this agent's browser in Home of Agents, then try again",
+]);
+
+function relayErrorText(code, status, payload, retryAfter, context, collecting) {
+  // The legacy fence shares one code across several reasons. Only its not_open
+  // sentence describes a stopped writer. A withheld result keeps its uncertainty.
+  if (!collecting && status === 423 && code === "browser_profile_authority_required" &&
+      LEGACY_NOT_OPEN_SENTENCES.has(payload?.message)) {
+    const words = context?.recipient
+      ? "The computer of the person you act for is not ready to reopen your browser. Ask them to open it in Home of Agents on that computer."
+      : "Your owner's computer is not ready to reopen your browser. Ask your owner to open it in Home of Agents on that computer.";
+    return `${code}: ${words}`;
+  }
   if (PROFILE_CODE.test(code)) return profileLine(code, context);
   if (RELAY_ERROR_TEXT[code]) return RELAY_ERROR_TEXT[code] + relaySuffix(code, payload, retryAfter);
   const detail = relayDetail(payload);
@@ -738,7 +755,7 @@ async function relaySend(message, signal, context, pending) {
     }
     // Any 429 on the collect is a limit on COLLECTING, never the relay refusing to send: the call already went.
     const code = collecting && r.status === 429 ? "collect_throttled" : relayErrorCode(r.status, r.payload);
-    const text = collecting && SENT_CALL_CODES.has(code) ? sentCallText(code, r.status, relayDetail(r.payload), "") : relayErrorText(code, r.status, r.payload, r.retryAfter, context);
+    const text = collecting && SENT_CALL_CODES.has(code) ? sentCallText(code, r.status, relayDetail(r.payload), "") : relayErrorText(code, r.status, r.payload, r.retryAfter, context, collecting);
     return { ok: false, code, ...(PROFILE_CODE.test(code) ? { profile: true } : {}), sent: collecting, text, status: r.status, payload: r.payload, retryAfter: r.retryAfter };
   }
 }
