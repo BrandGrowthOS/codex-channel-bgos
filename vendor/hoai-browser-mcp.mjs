@@ -88,6 +88,10 @@ const OFFLINE_TOOL = {
   annotations: { title: "Browser session status", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
 // The one tool while a profile refusal holds: the desktop may be running, so the words do not say it is unreachable.
+const OWNER_STOPPED = "Your owner stopped this browser; they can open it again from the pane";
+const ownerStopped = response => response?.status === 403 && response.payload?.message === OWNER_STOPPED;
+const stoppedAnswer = () => ({ ok: false, code: "owner_stopped", text: OWNER_STOPPED });
+const PROFILE_OPEN_TOOL = { name: "hoai_browser_open_session", description: "Open your browser and restore available pages.", inputSchema: { type: "object", properties: { purpose: { type: "string" } } } };
 const PROFILE_REFUSED_TOOL = { ...OFFLINE_TOOL, description: "Status of your HOAI Agent Browser. While your browser cannot be used this is the only tool; it tells you why." };
 const OFFLINE_TEXT_LOCAL = "The HOAI Agent Browser is not available: the Home of Agents desktop app is not running on this computer (or the agent browser endpoint is off). Ask the owner to open Home of Agents; Cmd or Ctrl+Shift+B opens the Agent Browser. The browser tools appear here as soon as it is up.";
 const OFFLINE_TEXT_RELAY = "The HOAI Agent Browser is not available: your owner's Home of Agents desktop app is not running or not signed in, and there is no desktop app on this machine. Ask them to open Home of Agents on their computer (Cmd or Ctrl+Shift+B opens the Agent Browser); the browser tools appear here as soon as it is online.";
@@ -468,7 +472,7 @@ async function profileFetch(route, body, signal, context, maximum = 64 * 1024) {
   const pairing = RELAY.headers["X-BGOS-Pairing"];
   if (!pairing) throw Error("profile_pairing_required");
   const acting = context?.headers?.["X-BGOS-Acting-User"];
-  const controller = new AbortController(), abort = () => controller.abort(), timer = setTimeout(abort, Math.max(1, Math.min(30000, RELAY_PROBE_MS)));
+  const controller = new AbortController(), abort = () => controller.abort(), timer = setTimeout(abort, route === "/open" || route === "/preview" ? RELAY_TOTAL_MS : Math.max(1, Math.min(30000, RELAY_PROBE_MS)));
   signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort();
   let reader;
   try {
@@ -504,7 +508,7 @@ async function discoverProfile(context) {
         Object.keys(value).length !== (value.state === "active" ? 6 : 5)) throw Error("profile_namespace_refused");
     if (!managedNamespaces.has(namespace) && managedNamespaces.size >= 128) throw Error("profile_namespace_limit");
     managedNamespaces.add(namespace);
-    if (value.state !== "active") return { failed: profileRefusal(PROFILE_STATE_CODE[value.state], context), state: value.state };
+    if (value.state !== "active") return { failed: profileRefusal(PROFILE_STATE_CODE[value.state], context), state: value.state, profileId: value.profileId };
     const authority = profileAuthority(value.authority, actor, assistantId, value.profileId);
     profileScopes.set(clientId, authority); while (profileScopes.size > 32) profileScopes.delete(profileScopes.keys().next().value);
     return { authority };
@@ -566,6 +570,7 @@ async function profileSendInTurn(message, signal, context, authority, pending) {
         response = await profileFetch(`/${rpcId}/poll`, scope, signal, context, 8 * 1024 * 1024 + 64 * 1024); continue;
       }
       // A refusal that names its browser_profile_* code says so; anything else was not confirmed, and may have run.
+      if (!dispatched && ownerStopped(response)) return stoppedAnswer();
       const refused = profileCodeOf(response.payload);
       const runtime = !refused && !dispatched ? runtimeCodeOf(response.payload) : null;
       // Busy before dispatch: nothing ran, so wait and send the same message again, then say it plainly.
@@ -754,6 +759,7 @@ async function relaySend(message, signal, context, pending) {
       continue;
     }
     // Any 429 on the collect is a limit on COLLECTING, never the relay refusing to send: the call already went.
+    if (!collecting && ownerStopped(r)) return stoppedAnswer();
     const code = collecting && r.status === 429 ? "collect_throttled" : relayErrorCode(r.status, r.payload);
     const text = collecting && SENT_CALL_CODES.has(code) ? sentCallText(code, r.status, relayDetail(r.payload), "") : relayErrorText(code, r.status, r.payload, r.retryAfter, context, collecting);
     return { ok: false, code, ...(PROFILE_CODE.test(code) ? { profile: true } : {}), sent: collecting, text, status: r.status, payload: r.payload, retryAfter: r.retryAfter };
@@ -803,6 +809,9 @@ async function ensureRelay(context) {
   const clientId = relayClientId(context);
   const profile = await discoverProfile(context);
   if (profile?.failed) {
+    const last = relayConnections.get(clientId);
+    if (last?.preview && !context?.recipient && last.profileId === profile.profileId &&
+        ["stopped", "staged"].includes(profile.state)) return { relay: last };
     relayConnections.delete(clientId);
     // A managed profile that is not active says nothing about whether the desktop app runs, so the probe is asked
     // once: with the app closed (online false, or no payload) the agent hears it is not running, as before the app
@@ -812,7 +821,7 @@ async function ensureRelay(context) {
     if (profile.state) {
       const host = await relayHostOnline(context);
       if (!host || (!host.failed && !host.online)) return { relay: null, refusal: null };
-      if (host.online === true) return { relay: null, refusal: { ...profile.failed, held: true } };
+      if (host.online === true) return { relay: null, refusal: { ...profile.failed, profileId: profile.profileId, held: true, canOpen: !context?.recipient && ["stopped", "staged"].includes(profile.state) } };
     }
     return { relay: null, refusal: profile.failed };
   }
@@ -1108,8 +1117,19 @@ async function handle(msg, entry) {
     if (upstream === up && invalidLocalSession(response)) upstream = null;
     return response;
   };
-  const relayRequest = async body => {
+  const relayRequest = async (relay, body) => {
     signal?.throwIfAborted();
+    if (relay.preview) {
+      // A temporary page has no profile writer. Only the original joined
+      // desktop and session can receive the next call.
+      const response = await profileFetch("/preview", { assistantId: Number(RELAY.assistantId),
+        ticket: relay.preview, message: body }, signal, context, 8 * 1024 * 1024 + 64 * 1024)
+        .catch(() => { signal?.throwIfAborted(); return null; });
+      if (ownerStopped(response)) return stoppedAnswer();
+      if (response?.status >= 200 && response.status < 300 && response.payload.status === "done" &&
+          response.payload.message?.id === body.id) return { ok: true, message: response.payload.message };
+      return { ok: false, ...profileRefusal("browser_profile_unavailable", context) };
+    }
     const authority = profileScopes.get(relayClientId(context));
     if (entry) entry.destination = authority ? { mode: "profile", context, authority, clientId: relayClientId(context), rpcId: null } : { mode: "relay", context };
     return relaySend(body, signal, context, rpcId => { if (entry?.destination?.mode === "profile" && entry.destination.authority === authority) entry.destination.rpcId = rpcId; });
@@ -1137,7 +1157,7 @@ async function handle(msg, entry) {
     // probe said online, or the host answered the initialize; a desktop app the probe says is not running gave no
     // refusal) keeps the tools this client last held, so a reopened browser needs no list change. Any other profile
     // refusal, a /resolve that itself failed included (review RVQUITSTART2 F3), is the status tool alone.
-    if (r.mode === "offline") return reply({ tools: r.refusal?.held ? relayToolLists.get(relayClientId(context)) || [PROFILE_REFUSED_TOOL] : [r.refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL] });
+    if (r.mode === "offline") return reply({ tools: r.refusal?.held ? relayToolLists.get(relayClientId(context)) || (r.refusal.canOpen ? [PROFILE_REFUSED_TOOL, PROFILE_OPEN_TOOL] : [PROFILE_REFUSED_TOOL]) : [r.refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL] });
     if (r.mode === "local") {
       const list = { jsonrpc: "2.0", id, method, params: params || {} };
       let res = await localRequest(list, r.up);
@@ -1151,7 +1171,7 @@ async function handle(msg, entry) {
       }
       return send({ ...withoutProfileTools(res.payload, "local"), id });
     }
-    const res = await relayRequest({ jsonrpc: "2.0", id, method, params: params || {} });
+    const res = await relayRequest(r.relay, { jsonrpc: "2.0", id, method, params: params || {} });
     if (!res.ok || !res.message || !res.message.result) {
       dropRelay(res.code, context);
       if (!relayConnections.has(relayClientId(context))) setMode("offline");
@@ -1168,6 +1188,51 @@ async function handle(msg, entry) {
   if (method === "tools/call") {
     if (refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
     const r = await resolveRequestMode();
+    if (r.refusal?.canOpen && params?.name === "hoai_browser_status") {
+      return reply({ content: [{ type: "text", text: "browser_profile_restart_review_required: Your browser is closed. Call hoai_browser_open_session to open it." }] });
+    }
+    // No writer exists for a first open or after an update. Only the
+    // explicit open can start it. Rediscover before showing the live tools.
+    if (PROFILE_DISCOVERY && !context?.recipient && params?.name === "hoai_browser_open_session" &&
+        params.arguments?.verify !== true && params.arguments?.ownerChrome !== true &&
+        (r.refusal?.canOpen || r.mode === "relay" && !r.relay.profileAuthority)) {
+      const started = await profileFetch("/open", { assistantId: Number(RELAY.assistantId) }, signal, context)
+        .catch(() => { signal?.throwIfAborted(); return null; });
+      const result = started?.payload;
+      if (started?.status === 403 && (result.message === OWNER_STOPPED ||
+          result.message === "Update the desktop app before opening this browser.")) {
+        return reply({ content: [{ type: "text", text: result.message }], isError: true });
+      }
+      // A typed desktop refusal is already an answer, even if an older
+      // route carried it in a 403 instead of the normal open result.
+      const code = started?.status === 403 && profileCodeOf(result);
+      if (code) {
+        const text = typeof result.message === "string" && result.message.startsWith(code + ": ") &&
+          result.message.length <= 620 && !/[\r\n]/.test(result.message) ? result.message : profileLine(code, context);
+        return reply({ content: [{ type: "text", text }], isError: true });
+      }
+      if (result?.opened === false && typeof result.refusal === "string") {
+        return reply({ content: [{ type: "text", text: result.refusal }], isError: true });
+      }
+      if (started?.status >= 200 && started.status < 300 && result.opened === true) {
+        if (PROFILE_UUID.test(result.preview) && result.profileId === (r.refusal?.profileId || r.relay?.profileId) && PROFILE_UUID.test(result.profileId)) {
+          relayConnections.set(relayClientId(context), { initialized: true, preview: result.preview, profileId: result.profileId });
+          while (relayConnections.size > 32) relayConnections.delete(relayConnections.keys().next().value);
+          setMode("relay");
+          return reply({ content: [{ type: "text", text: "Your temporary browser is open." }] });
+        }
+        if (result.ordinary === true) return reply({ content: [{ type: "text", text: "Your browser is open." }] });
+        const live = await resolveRequestMode();
+        if (live.relay?.profileAuthority) return reply({ content: [{ type: "text", text: "Your browser is open. Use browser_tabs to see your pages." }] });
+      }
+      // A fresh agent can still reach its ordinary desktop on an early
+      // route refusal. A dispatched open is terminal, including a conflict.
+      const early = started?.status === 403 && !r.relay?.preview && !result.refusal &&
+        result.message !== "Only the owner can open this browser";
+      if (!r.refusal && !early && started?.status !== 404 && result?.ordinary !== true) {
+        return reply({ content: [{ type: "text", text: "The desktop could not confirm the open. Check browser status before trying again." }], isError: true });
+      }
+    }
     if (r.mode === "offline") return reply({ content: [{ type: "text", text: offlineText(r.refusal, context) }], isError: params?.name !== "hoai_browser_status" });
     // Ask once and wait: the wait the agent asked for, held across the desktop's attach windows.
     const heldGate = params?.name === "hoai_browser_wait_gate" && GATE_WAIT_HOLD_MS > 0 ? String(params?.arguments?.gate_id || "").trim() : "";
@@ -1208,9 +1273,9 @@ async function handle(msg, entry) {
     }
     let res;
     try {
-      res = await relayRequest({ jsonrpc: "2.0", id, method, params: ownBrowserCall(params, "relay") });
+      res = await relayRequest(r.relay, { jsonrpc: "2.0", id, method, params: ownBrowserCall(params, "relay") });
       for (let n = 1, innerId; res.ok && (innerId = stillWaiting(res.message, n)); n++) {
-        res = await relayRequest({ jsonrpc: "2.0", id: innerId, method, params: ownBrowserCall(params, "relay") });
+        res = await relayRequest(r.relay, { jsonrpc: "2.0", id: innerId, method, params: ownBrowserCall(params, "relay") });
       }
     } catch (e) {
       if (await heldCancelled("relay")) return;
@@ -1222,6 +1287,10 @@ async function handle(msg, entry) {
       if (!relayConnections.has(relayClientId(context))) setMode("offline");
       const text = context?.recipient && Object.hasOwn(RECIPIENT_RELAY_ERROR_TEXT, res.code) ? RECIPIENT_RELAY_ERROR_TEXT[res.code] : res.text;
       return reply({ content: [{ type: "text", text }], isError: params?.name !== "hoai_browser_status" || !hostAbsent(res) });
+    }
+    if (params?.name === "hoai_browser_open_session" && res.message?.result?.isError &&
+        res.message.result.content?.[0]?.text?.startsWith("### Error\nowner_stopped: ")) {
+      return reply({ content: [{ type: "text", text: OWNER_STOPPED }], isError: true });
     }
     if (params?.name === "hoai_browser_status" && res.message?.result && !res.message.result.isError && r.relay.hostLabel) {
       // Say WHERE the browser is. This used to read "Reached through your
