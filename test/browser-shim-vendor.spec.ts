@@ -25,10 +25,9 @@
  *    `core.autocrlf` hands a Windows checkout a different byte sequence and the
  *    hash is unverifiable on disk for exactly the people most likely to check.
  *  - the cross-tree case: BGOS is a separate private repo and is NOT on this
- *    repo's CI runner, but bgos-claude-plugin is public and ships the same
- *    bytes as `bin/hoai-browser-mcp.mjs`. CI fetches that file at the commit
- *    pinned in `vendor/hoai-browser-mcp.vendor.json` (`pluginRef`, see
- *    scripts/fetch-plugin-shim.mjs) and sets `HOAI_BROWSER_SHIM_SOURCE` to it.
+ *    repo's CI runner. At the pinned pluginRef, scripts/fetch-plugin-shim.mjs
+ *    verifies the plugin file and reverses any recorded ahead patch before
+ *    setting HOAI_BROWSER_SHIM_SOURCE to the resulting BGOS source.
  *    In CI (`CI=true`) the source is REQUIRED: if it is missing the suite
  *    FAILS, so a broken fetch step cannot turn the comparison back into a
  *    silent pass. On a developer machine the case still skips without the
@@ -141,7 +140,7 @@ describe("the vendored HOAI browser shim", () => {
   });
 });
 
-// The cross-tree comparison. CI fetches the plugin's copy at the pinned ref and
+// The cross-tree comparison. CI recovers the source at the pinned ref and
 // sets HOAI_BROWSER_SHIM_SOURCE (scripts/fetch-plugin-shim.mjs), and in CI this
 // case must not be skippable: with CI=true a missing or unreadable source is a
 // FAILURE, because a skip here is exactly how drift used to pass unseen. On a

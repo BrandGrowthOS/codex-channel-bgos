@@ -4,9 +4,8 @@
 truth, `frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs`. It is
 not a fork and must never be edited here: the shim is framework neutral by
 design (relay plan decision 11.2, it never reads a plugin's files and takes its
-credentials from `HOAI_RELAY_*` env), so every channel plugin ships the same
-bytes and only the launcher differs. `bgos-claude-plugin` vendors the same file
-as `bin/hoai-browser-mcp.mjs` with the same pin.
+credentials from `HOAI_RELAY_*` env). The other plugin can carry an explicit
+patch on top of this same source. Keep this channel at the raw BGOS bytes.
 
 The expected hash lives in `vendor/hoai-browser-mcp.vendor.json` and is checked
 by `test/browser-shim-vendor.spec.ts` on every `npm test`. Fix the shim in BGOS,
@@ -32,13 +31,16 @@ then bring the copy across with this list.
 3. **Bump the pin.** Put the new hash and today's date in
    `vendor/hoai-browser-mcp.vendor.json`. This is the step that makes drift
    loud: the guard fails until the pin and the file agree, so a re-vendor cannot
-   land without someone stating the new hash in the tree. Also set
-   `pluginRef` there to the full commit sha of a `bgos-claude-plugin` commit
-   whose `bin/hoai-browser-mcp.mjs` has these same bytes (CI downloads that file
-   and compares it; it is the one line that moves the comparison). Order
-   matters: land (or push) that plugin commit first and pin a sha reachable
-   from the plugin's `main`, because CI goes red until the commit exists and
-   can be fetched.
+   land without someone stating the new hash in the tree. Set `sourceCommit`
+   to the full BGOS commit and `pluginRef` to the full plugin commit that
+   pins that source. CI needs that plugin commit to be publicly reachable.
+
+   The fetch script reads the plugin pin and shim at that one commit. It
+   checks the source commit, source hash and shipped hash. When the pin has
+   `aheadOfSource`, it reads the named patch at the same commit and reverses
+   it in memory. The resulting bytes must match the channel hash before the
+   script writes a comparison file. Keep the raw guard strict. Pointing it
+   directly at a patched plugin file must fail.
 
 4. **Run the guard with the cross-tree check armed**, on the machine that has
    both trees:
@@ -49,13 +51,9 @@ then bring the copy across with this list.
    ```
 
    No second tree on your machine? `node scripts/fetch-plugin-shim.mjs`
-   downloads the plugin's copy at the pinned `pluginRef` and prints the path to
-   use as `HOAI_BROWSER_SHIM_SOURCE`. Without that variable the case skips on a
-   developer machine, with a loud warning. In CI (`CI=true`) it never skips:
-   `test.yml` and `publish.yml` run the same fetch script before `npm test`
-   (BGOS is private, but `bgos-claude-plugin` is public and ships the same
-   bytes, so no token or secret is needed), and a missing source fails the
-   suite.
+   prints the source path to use as `HOAI_BROWSER_SHIM_SOURCE`. Without
+   that variable the local comparison skips with a warning. Both CI workflows
+   run the script before `npm test` and fail if the source is missing.
 
 5. **Run the behavioural cover**, which catches a shim that no longer *works*
    rather than one that merely changed:
@@ -69,10 +67,8 @@ then bring the copy across with this list.
    (`vendor/` ships through the `files` list). A vendored fix nobody publishes
    reaches nobody.
 
-7. **The other plugin ships the same bytes.** Re-vendor
-   `bgos-claude-plugin`'s `bin/hoai-browser-mcp.mjs` first (step 3 needs its
-   commit), since this repo's CI compares against that copy and stays red while
-   the plugin is behind.
+7. **Update the plugin first.** Step 3 needs the plugin commit. The two
+   source hashes must agree even when the shipped files differ.
 
 ## What none of this catches
 
