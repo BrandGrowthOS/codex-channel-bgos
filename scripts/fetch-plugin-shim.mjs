@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Recover the pinned source from the public plugin for the cross-tree test.
 // When the plugin leads, verify its pin and reverse its patch in memory.
-// All inputs come from the same immutable pluginRef. No fetched code runs.
+// If the channel incorporated that patch, check its base and keep the shipped bytes.
+// All plugin inputs come from the same immutable pluginRef. No fetched code runs.
 //
 // Usage:
 //   node scripts/fetch-plugin-shim.mjs            # when GITHUB_ENV is set (Actions), also exports HOAI_BROWSER_SHIM_SOURCE through it
@@ -112,9 +113,18 @@ function recoverSource(vendor, patch) {
 }
 
 const metadata = JSON.parse((await download("bin/hoai-browser-mcp.vendor.json")).toString("utf8"));
-if (metadata.file !== path || metadata.source !== pin.source || metadata.sourceCommit !== pin.sourceCommit)
+const base = pin.pluginPatchBase;
+if (base !== undefined) {
+  if (!/^[0-9a-f]{40}$/.test(base?.sourceCommit) || base.sourceCommit === pin.sourceCommit ||
+      !/^[0-9a-f]{64}$/.test(base.sourceSha256))
+    fail("invalid plugin patch base");
+  if (!metadata.aheadOfSource) fail("missing ahead patch for the recorded base");
+}
+const sourceCommit = base ? base.sourceCommit : pin.sourceCommit;
+const sourceHash = base ? base.sourceSha256 : pin.sha256;
+if (metadata.file !== path || metadata.source !== pin.source || metadata.sourceCommit !== sourceCommit)
   fail("plugin file or source commit differs from the channel pin");
-if (metadata.sourceSha256 !== pin.sha256)
+if (metadata.sourceSha256 !== sourceHash)
   fail("plugin source hash differs from the channel pin");
 const vendor = await download(path);
 if (hash(vendor) !== metadata.sha256) fail("plugin hash differs from its pin");
@@ -125,7 +135,13 @@ if (metadata.aheadOfSource !== undefined) {
     fail("invalid ahead patch declaration");
   bytes = recoverSource(vendor, await download(ahead));
 }
-if (hash(bytes) !== pin.sha256) fail("recovered source hash differs from the channel pin");
+if (hash(bytes) !== sourceHash) fail("recovered source hash differs from the channel pin");
+if (base) {
+  if (metadata.sha256 !== pin.sha256) fail("plugin shipped hash differs from the channel pin");
+  if (!vendor.equals(readFileSync(join(ROOT, "vendor/hoai-browser-mcp.mjs"))))
+    fail("bundled shim differs from the plugin file");
+  bytes = vendor;
+}
 
 mkdirSync(outDir, { recursive: true });
 writeFileSync(dest, bytes);

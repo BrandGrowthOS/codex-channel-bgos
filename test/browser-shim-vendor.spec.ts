@@ -26,8 +26,9 @@
  *    hash is unverifiable on disk for exactly the people most likely to check.
  *  - the cross-tree case: BGOS is a separate private repo and is NOT on this
  *    repo's CI runner. At the pinned pluginRef, scripts/fetch-plugin-shim.mjs
- *    verifies the plugin file and reverses any recorded ahead patch before
- *    setting HOAI_BROWSER_SHIM_SOURCE to the resulting BGOS source.
+ *    verifies the plugin file and any recorded patch. It exports the shipped
+ *    bytes if the source incorporated the patch, or the recovered base if
+ *    the plugin still leads.
  *    In CI (`CI=true`) the source is REQUIRED: if it is missing the suite
  *    FAILS, so a broken fetch step cannot turn the comparison back into a
  *    silent pass. On a developer machine the case still skips without the
