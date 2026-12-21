@@ -33,14 +33,22 @@ then bring the copy across with this list.
    loud: the guard fails until the pin and the file agree, so a re-vendor cannot
    land without someone stating the new hash in the tree. Set `sourceCommit`
    to the full BGOS commit and `pluginRef` to the full plugin commit that
-   pins that source. CI needs that plugin commit to be publicly reachable.
+   provides the comparison file. CI needs that commit to be publicly reachable.
 
-   The fetch script reads the plugin pin and shim at that one commit. It
-   checks the source commit, source hash and shipped hash. When the pin has
-   `aheadOfSource`, it reads the named patch at the same commit and reverses
-   it in memory. The resulting bytes must match the channel hash before the
-   script writes a comparison file. Keep the raw guard strict. Pointing it
-   directly at a patched plugin file must fail.
+   The fetch script checks the plugin pin and shipped file at that one
+   commit. Choose the matching case below. The raw guard always requires
+   an exact match with the channel bytes.
+
+   - When both pins name the same source, omit `pluginPatchBase`. If the
+     plugin has an `aheadOfSource` patch, the script reverses it in memory
+     and checks the recovered source against the channel hash.
+   - When the source has incorporated the plugin patch exactly, record
+     the earlier plugin `sourceCommit` and `sourceSha256` in
+     `pluginPatchBase`. Keep the new commit and hash at the top level.
+     The script still reverses the patch to verify the earlier base.
+     It exports the shipped plugin file only when its hash and bytes
+     match the channel pin and bundled file. Remove `pluginPatchBase`
+     when the plugin pin catches up.
 
 4. **Run the guard with the cross-tree check armed**, on the machine that has
    both trees:
@@ -67,8 +75,8 @@ then bring the copy across with this list.
    (`vendor/` ships through the `files` list). A vendored fix nobody publishes
    reaches nobody.
 
-7. **Update the plugin first.** Step 3 needs the plugin commit. The two
-   source hashes must agree even when the shipped files differ.
+7. **Check the plugin commit first.** If neither case in step 3 applies,
+   update the plugin before changing the channel pin.
 
 ## What none of this catches
 

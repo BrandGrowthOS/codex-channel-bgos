@@ -273,6 +273,10 @@ const managedNamespaces = new Set(); // No fallback after this process saw a nam
 // is reachable, tools/list answers this list (mission 450 goal 2): the agent's own close no longer takes its tools away
 // until a status call, and every call still resolves fresh, so a call on the closed browser is refused as before.
 const relayToolLists = new Map();
+// Between turns this stdio connection can repeat only the list it already showed.
+// This snapshot carries no sender context and is never used to route a call.
+let advertisedTools = [OFFLINE_TOOL];
+let retryListChange = false;
 let clientInfo = null;
 let clientProtocol = PROTOCOL_VERSION;
 let initSeq = 0;
@@ -350,10 +354,21 @@ function readManagedContext() {
     const clientId = crypto.createHash("sha256").update(JSON.stringify([CLIENT_ID, context.actingUserId, context.chatId, context.sessionId])).digest("hex");
     const recipient = context.actingUserId !== context.ownerUserId;
     const headers = recipient ? { "X-BGOS-Acting-User": context.actingUserId } : {};
-    return Object.freeze({ valid: true, clientId, actingUserId: context.actingUserId, headers: Object.freeze(headers), recipient });
+    // Only the signed context at admission can name the calling turn.
+    const named = context.basis;
+    // An owner's tap names its message, or its own card (owner_tap, never without a window end), only until its
+    // window ends (`until`, signed inside the basis), on every send.
+    const tap = named && Object.keys(named).length === 3 && Object.hasOwn(named, "until");
+    const basis = !recipient && named && (Object.keys(named).length === 2 || tap) &&
+      (named.kind === "owner_message" || named.kind === "owner_task" || (named.kind === "owner_tap" && tap)) &&
+      typeof named.id === "string" && /^[1-9][0-9]{0,14}$/.test(named.id) ? Object.freeze({ kind: named.kind, id: named.id }) : null;
+    const mixedTurn = !recipient && named === null && context.mixedTurn === true;
+    const basisUntil = basis && tap ? (Number.isFinite(named.until) ? named.until : -Infinity) : null;
+    return Object.freeze({ valid: true, clientId, actingUserId: context.actingUserId, headers: Object.freeze(headers), recipient, basis, basisUntil, mixedTurn });
   } catch { return CONTEXT_REFUSAL; }
 }
 const relayClientId = context => context?.clientId || CLIENT_ID;
+const turnBasis = context => context?.basis && !(typeof context.basisUntil === "number" && Date.now() > context.basisUntil) ? context.basis : null;
 
 function readDiscovery() {
   try {
@@ -376,8 +391,10 @@ function offlineText(refusal, context) {
 }
 
 function setMode(next) {
-  if (next === mode) return;
+  if (next === mode && !retryListChange) return;
   mode = next;
+  advertisedTools = null;
+  retryListChange = false;
   write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
 }
 
@@ -556,11 +573,12 @@ async function profileSend(message, signal, context, authority, pending) {
 }
 async function profileSendInTurn(message, signal, context, authority, pending) {
   const clientId = relayClientId(context), scope = { assistantId: authority.assistantId, clientId, authority, waitMs: 0 };
+  const call = () => ({ ...scope, message, basis: turnBasis(context) });
   let sent = false, dispatched = false, busySince = null, busyWait = BUSY_FIRST_WAIT_MS;
   try {
     signal?.throwIfAborted();
     const started = Date.now(); sent = true;
-    let response = await profileFetch("/call", { ...scope, message }, signal, context, 8 * 1024 * 1024 + 64 * 1024);
+    let response = await profileFetch("/call", call(), signal, context, 8 * 1024 * 1024 + 64 * 1024);
     for (;;) {
       if (response.status >= 200 && response.status < 300 && response.payload.status === "done") return { ok: true, message: response.payload.message || {} };
       if (response.status >= 200 && response.status < 300 && response.payload.status === "pending" && PROFILE_UUID.test(response.payload.rpcId)) {
@@ -580,7 +598,7 @@ async function profileSendInTurn(message, signal, context, authority, pending) {
         if (left > 0) {
           await sleep(Math.max(25, Math.min(busyWait, left)), signal);
           busyWait = Math.min(BUSY_LONGEST_WAIT_MS, busyWait * 2);
-          response = await profileFetch("/call", { ...scope, message }, signal, context, 8 * 1024 * 1024 + 64 * 1024); continue;
+          response = await profileFetch("/call", call(), signal, context, 8 * 1024 * 1024 + 64 * 1024); continue;
         }
         return { ok: false, code: RUNTIME_BUSY_CODE, busy: true, sent: false, text: `${RUNTIME_BUSY_CODE}: ${RUNTIME_BUSY_TEXT}` };
       }
@@ -720,7 +738,7 @@ async function relaySend(message, signal, context, pending) {
   signal?.throwIfAborted();
   const authority = profileScopes.get(relayClientId(context));
   if (authority) return profileSend(message, signal, context, authority, pending);
-  const body = { clientId: relayClientId(context), message, waitMs: RELAY_WAIT_MS };
+  const body = { clientId: relayClientId(context), message, waitMs: RELAY_WAIT_MS, basis: turnBasis(context) };
   if (RELAY.assistantId) body.assistantId = RELAY.assistantId;
   const startedAt = Date.now();
   let collecting = false; // true once the call went pending: from then on it was SENT, whatever the answer
@@ -979,7 +997,8 @@ function withProfileRefusal(message, context) {
 
 const resolving = new Map();
 function resolveMode(context = readManagedContext()) {
-  if (context?.valid === false) { setMode("offline"); return Promise.resolve({ mode: "offline", refusal: context }); }
+  // Refuse this request without changing the host mode or triggering a probe.
+  if (context?.valid === false) return Promise.resolve({ mode: "offline", refusal: context });
   const key = relayClientId(context);
   if (!resolving.has(key)) resolving.set(key, doResolveMode(context).finally(() => resolving.delete(key)));
   return resolving.get(key);
@@ -1010,8 +1029,9 @@ async function doResolveMode(context) {
 }
 
 // While a host is missing, look for it so the tools appear without a request.
+// Also retry a missed reconnect notice on the next live tick if the client stays idle.
 const probe = setInterval(() => {
-  if (mode !== "offline" || !clientInfo) return;
+  if ((mode !== "offline" && !retryListChange) || !clientInfo) return;
   if (!RELAY && !readDiscovery()) return;
   resolveMode().catch(() => {});
 }, RELAY_PROBE_MS);
@@ -1097,13 +1117,29 @@ async function cancelRequest(notification) {
   }
 }
 
+function withTurnNotice(response) {
+  const text = "This turn also carried someone else's message. If this does not go through, end your turn and ask your owner to send the request again on its own.";
+  if (response.error) return { ...response, error: { ...response.error, message: response.error.message ? response.error.message + "\n" + text : text } };
+  const result = response.result;
+  if (!result) return { ...response, result: { isError: true, content: [{ type: "text", text }] } };
+  const content = Array.isArray(result.content) ? result.content : [];
+  return { ...response, result: { ...result, content: [...content, { type: "text", text }] } };
+}
+
 async function handle(msg, entry) {
   const { id, method, params } = msg;
-  const send = response => { if (!entry?.cancelled) write(response); };
+  const context = entry?.context ?? readManagedContext();
+  const send = response => {
+    if (entry?.cancelled) return;
+    if (method === "tools/list" && Array.isArray(response.result?.tools)) advertisedTools = response.result.tools;
+    // Only a dispatched tool call carries the basis. Add advice once, after any retries.
+    const mode = entry?.destination?.mode;
+    const advise = method === "tools/call" && context?.mixedTurn && (mode === "profile" || mode === "relay");
+    write(advise ? withTurnNotice(response) : response);
+  };
   const reply = (result) => send({ jsonrpc: "2.0", id, result });
   const fail = (code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
   const signal = entry?.controller.signal;
-  const context = entry?.context ?? readManagedContext();
   const resolveRequestMode = async () => {
     signal?.throwIfAborted();
     const resolved = await resolveMode(context);
@@ -1153,6 +1189,12 @@ async function handle(msg, entry) {
   if (method === "ping") return reply({});
   if (method === "tools/list") {
     const r = await resolveRequestMode();
+    if (r.refusal === CONTEXT_REFUSAL) {
+      // A reconnect can finish after the turn ends. If the client missed the new
+      // list, announce it once more on the next verified resolve.
+      if (advertisedTools === null && mode !== "offline") retryListChange = true;
+      return reply({ tools: advertisedTools ?? [OFFLINE_TOOL] });
+    }
     // Offline only because of the managed browser's own state on a browser that was reached (refusal.held: the host
     // probe said online, or the host answered the initialize; a desktop app the probe says is not running gave no
     // refusal) keeps the tools this client last held, so a reopened browser needs no list change. Any other profile
@@ -1186,7 +1228,7 @@ async function handle(msg, entry) {
     return send({ ...served, id });
   }
   if (method === "tools/call") {
-    if (refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
+    if (context?.valid !== false && refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
     const r = await resolveRequestMode();
     if (r.refusal?.canOpen && params?.name === "hoai_browser_status") {
       return reply({ content: [{ type: "text", text: "browser_profile_restart_review_required: Your browser is closed. Call hoai_browser_open_session to open it." }] });
