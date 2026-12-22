@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { BrowserRelayCredentials } from "./browser-mcp.js";
 
 const validUser = (value: unknown): value is string =>
@@ -45,10 +45,42 @@ export function sweepStaleBrowserContexts(root: string): void {
   }
 }
 
+const LOG = "[codex-channel-bgos]";
+const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException | null)?.code ?? "unknown error";
+
+// On Windows a rename over a file another process has open fails, and the
+// browser shim opens these files every second, for well under a millisecond.
+const RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_TRIES = 5;
+const RENAME_WAIT_MS = 5;
+
+/**
+ * A rename tried again for a few milliseconds while a reader has the target
+ * open. It blocks on purpose: a turn's authority must be in place, or gone,
+ * before the next line runs. Any other error fails at once.
+ */
+function renameOver(from: string, to: string): void {
+  for (let tries = 1; ; tries++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      if (tries >= RENAME_TRIES || !RENAME_RETRY_CODES.has(errorCode(error))) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_WAIT_MS);
+    }
+  }
+}
+
 function writeJson(path: string, value: unknown): void {
   const temp = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
-  renameSync(temp, path);
+  try {
+    writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+    renameOver(temp, path);
+  } catch (error) {
+    console.error(`${LOG} browser access file ${basename(path)} could not be written: ${errorCode(error)}`);
+    try { rmSync(temp, { force: true }); } catch {}
+    throw error;
+  }
 }
 
 /** One MCP process scope. Never share its files with detached or forked work. */
@@ -76,23 +108,40 @@ export class BrowserContext {
     this.invalidate();
   }
 
-  private invalidate(): void {
+  /**
+   * Withdraw the current turn's authority. Never throws, because it runs while
+   * the app server's output is being read. A file that cannot be replaced is
+   * removed, which the shim refuses the same way, and either file is enough.
+   * False when both are still in place.
+   */
+  private invalidate(): boolean {
     clearInterval(this.timer);
     this.timer = undefined;
-    if (this.disposed) return;
-    writeJson(this.markerPath, { schemaVersion: 1, live: false });
-    writeJson(this.path, { context: { live: false } });
+    if (this.disposed) return true;
+    let withdrawn = false;
+    for (const [path, value] of [
+      [this.markerPath, { schemaVersion: 1, live: false }],
+      [this.path, { context: { live: false } }],
+    ] as const) {
+      try {
+        try { writeJson(path, value); } catch { rmSync(path, { force: true }); }
+        withdrawn = true;
+      } catch (error) {
+        console.error(`${LOG} browser access file ${basename(path)} could not be removed: ${errorCode(error)}`);
+      }
+    }
+    return withdrawn;
   }
 
+  /** Throws one plain line, fit for the owner, when the turn's files cannot be written. */
   begin(actor: string | null | undefined, input: unknown): (forgetActor?: boolean) => void {
     const generation = ++this.generation;
-    this.invalidate();
+    if (!this.invalidate()) throw this.notStarted();
     this.lastActor = validUser(actor) ? actor : null;
     if (this.disposed || !this.lastActor || !validUser(this.relay?.ownerUserId) || !this.relay?.pairingToken) return () => {};
     const turnId = randomUUID();
     const promptHash = createHash("sha256").update(JSON.stringify(input) ?? "").digest("hex");
     const marker = { schemaVersion: 1, turnId, sessionId: this.sessionId, promptHash, live: true };
-    writeJson(this.markerPath, marker);
     const publish = () => {
       const context = {
         schemaVersion: 1, assistantId: String(this.relay!.assistantId),
@@ -104,7 +153,12 @@ export class BrowserContext {
       const signature = createHmac("sha256", this.relay!.pairingToken).update(JSON.stringify(context)).digest("hex");
       writeJson(this.path, { context, signature });
     };
-    publish();
+    try {
+      writeJson(this.markerPath, marker);
+      publish();
+    } catch {
+      throw this.notStarted();
+    }
     this.timer = setInterval(() => { try { publish(); } catch { this.end(); } }, 20_000);
     this.timer.unref();
     return (forgetActor = false) => {
@@ -112,6 +166,11 @@ export class BrowserContext {
       if (forgetActor) this.lastActor = null;
       this.invalidate();
     };
+  }
+
+  private notStarted(): Error {
+    this.end();
+    return new Error("The agent's browser access could not be prepared, so this turn was not started. Please send your message again.");
   }
 
   /** A continuation inherits only this process's last admitted thread actor. */

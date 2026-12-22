@@ -20,10 +20,16 @@
 //            client keeps the relay tools it last held, and each call answers
 //            the state.
 //
-// Whenever the mode changes the shim sends notifications/tools/list_changed,
-// so clients that honour it refresh the tool list; while relay credentials
-// exist and the host is offline it probes the backend every 20 s so the tools
-// appear the moment the owner opens the app.
+// Whenever the list a client would be answered differs from the one it was last
+// shown, the shim sends notifications/tools/list_changed, so clients that honour
+// it refresh the tool list (they never list again by themselves). The LIST is
+// compared, not the mode: "offline, sender not verified" and "offline, closed
+// but can be opened" are one mode with two lists. While relay credentials exist
+// and the host is offline it probes the backend every 20 s so the tools appear
+// the moment the owner opens the app. A managed shim that was only asked between
+// turns (a restarted session) also reads its signed context file every second,
+// a local read, and looks once as each verified turn starts, so the tools come
+// with the turn and not with a later probe.
 //
 // The app installs a copy at ~/.hoai/bin/hoai-browser-mcp.mjs; plugins ship
 // their own copy. Source of truth: frontend/electron-app/agent-browser/shim/.
@@ -48,6 +54,12 @@ const RELAY_WAIT_MS = 45_000;
 // Longer than any engine timeout (navigation 30 s, browser_wait_for 30 s).
 const RELAY_TOTAL_MS = Number(process.env.HOAI_RELAY_TOTAL_MS) || 180_000;
 const RELAY_PROBE_MS = Number(process.env.HOAI_RELAY_PROBE_MS) || 20_000;
+// While the client was shown no browser tools, the turn's signed context file is read this often (a local read, no
+// request), so a turn that starts is looked at once, within a second, and not on a probe that happens to land inside it.
+const CONTEXT_WATCH_MS = Number(process.env.HOAI_RELAY_CONTEXT_WATCH_MS) || 1_000;
+// The same look as the turn's own files change, while the client holds a recipient's list. On unless "0": for a file
+// system that reports no changes, and for the tests of what still holds without it.
+const CONTEXT_WATCH_FILES = process.env.HOAI_RELAY_CONTEXT_WATCH_FILES !== "0";
 // One status probe may hold back a refusal the agent is waiting for (a profile that is not active, the backend's
 // browser_profile_writer_offline), so it is bounded; a probe that times out is a failed probe, never "offline".
 const RELAY_PROBE_TIMEOUT_MS = Number(process.env.HOAI_RELAY_PROBE_TIMEOUT_MS) || 10_000;
@@ -273,10 +285,16 @@ const managedNamespaces = new Set(); // No fallback after this process saw a nam
 // is reachable, tools/list answers this list (mission 450 goal 2): the agent's own close no longer takes its tools away
 // until a status call, and every call still resolves fresh, so a call on the closed browser is refused as before.
 const relayToolLists = new Map();
-// Between turns this stdio connection can repeat only the list it already showed.
-// This snapshot carries no sender context and is never used to route a call.
-let advertisedTools = [OFFLINE_TOOL];
-let retryListChange = false;
+// The list this stdio connection last answered, or last announced: what the client holds, or is about to ask for.
+// Between turns the shim repeats only a list it already answered, never one it only announced. It names no sender and
+// is never used to route a call. live: the tools are a browser's own. clientId: the verified client it last held for,
+// null for a list answered without one. host: the share recipient a list was made for, whose own browser may have
+// written its names and words; null for the owner's turns and for a list answered without a sender.
+let told = { tools: [OFFLINE_TOOL], live: false, clientId: null, host: null, answered: true };
+let listed = false; // this client was answered a list at least once
+// Profiles whose owner pressed Stop, as the agent's own open was told. /resolve says only "stopped", so this is the one
+// way the status can say so. Forgotten once a /resolve shows the profile in any other state.
+const ownerStops = new Set();
 let clientInfo = null;
 let clientProtocol = PROTOCOL_VERSION;
 let initSeq = 0;
@@ -364,7 +382,7 @@ function readManagedContext() {
       typeof named.id === "string" && /^[1-9][0-9]{0,14}$/.test(named.id) ? Object.freeze({ kind: named.kind, id: named.id }) : null;
     const mixedTurn = !recipient && named === null && context.mixedTurn === true;
     const basisUntil = basis && tap ? (Number.isFinite(named.until) ? named.until : -Infinity) : null;
-    return Object.freeze({ valid: true, clientId, actingUserId: context.actingUserId, headers: Object.freeze(headers), recipient, basis, basisUntil, mixedTurn });
+    return Object.freeze({ valid: true, clientId, turnId: context.turnId, actingUserId: context.actingUserId, headers: Object.freeze(headers), recipient, basis, basisUntil, mixedTurn, markerPath: context.markerPath });
   } catch { return CONTEXT_REFUSAL; }
 }
 const relayClientId = context => context?.clientId || CLIENT_ID;
@@ -390,11 +408,48 @@ function offlineText(refusal, context) {
   return RELAY ? OFFLINE_TEXT_RELAY : OFFLINE_TEXT_LOCAL;
 }
 
-function setMode(next) {
-  if (next === mode && !retryListChange) return;
-  mode = next;
-  advertisedTools = null;
-  retryListChange = false;
+// The share recipient a list made now is for, else null (the owner's turn).
+const listHost = context => context?.recipient ? context.actingUserId : null;
+// Whose list this is: the recipient's whose browser wrote any of it, else nobody's (the shim's own tools alone).
+const SHIM_TOOLS = new Set([OFFLINE_TOOL, PROFILE_OPEN_TOOL, PROFILE_REFUSED_TOOL]);
+const listAuthor = (tools, context) => tools.some(tool => !SHIM_TOOLS.has(tool)) ? listHost(context) : null;
+// The client holds a list made for another person's turn than this one's, and that person was a share recipient.
+const foreignList = context => told.host !== null && told.host !== listHost(context);
+
+/** What tools/list answers a verified client while no browser can serve it. */
+function offlineTools(refusal, context) {
+  // Offline only because of the managed browser's own state on a browser that was reached (refusal.held: the host
+  // probe said online, or the host answered the initialize; a desktop app the probe says is not running gave no
+  // refusal) keeps the tools this client last held, so a reopened browser needs no list change. Any other profile
+  // refusal, a /resolve that itself failed included (it never learned whether the browser was reached), is the
+  // status tool alone.
+  if (!refusal?.held) return [refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL];
+  return relayToolLists.get(relayClientId(context)) || (refusal.canOpen ? [PROFILE_REFUSED_TOOL, PROFILE_OPEN_TOOL] : [PROFILE_REFUSED_TOOL]);
+}
+
+/**
+ * Tells the client its list is out of date, only when it is. `tools` is what this verified client would be answered now.
+ * New tools are always told. Tools that went away are told only when that is certain and theirs (`exact`: the desktop
+ * app is gone, or a live browser lists others; and the client's list last held for this same sender), so neither a
+ * browser's passing state nor another chat's shorter list takes any away; each call is still refused with its reason.
+ * Two live lists are compared whole, since an updated app may change a tool's words or arguments.
+ */
+function tellListChange(tools, { live, exact, context }) {
+  const clientId = relayClientId(context), host = listAuthor(tools, context), names = list => list.map(tool => tool?.name);
+  // A list made in a share recipient's turn may hold their own browser's names and words. It stays only in that
+  // person's turns: in anyone else's it is replaced, and told, whenever it differs at all, names or words.
+  if (foreignList(context)) {
+    if (JSON.stringify(tools) === JSON.stringify(told.tools)) { told.clientId = clientId; told.host = host; return; }
+    told = { tools, live, clientId, host, answered: false };
+    write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    return;
+  }
+  const had = new Set(names(told.tools)), now = new Set(names(tools));
+  const gained = [...now].some(name => !had.has(name));
+  const other = [...had].some(name => !now.has(name)) || live && told.live && JSON.stringify(tools) !== JSON.stringify(told.tools);
+  if (!gained && !other) { told.clientId = clientId; return; } // the same list, now confirmed for this sender
+  if (!gained && !(exact && told.clientId === clientId)) return;
+  told = { tools, live, clientId, host, answered: false };
   write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
 }
 
@@ -525,6 +580,7 @@ async function discoverProfile(context) {
         Object.keys(value).length !== (value.state === "active" ? 6 : 5)) throw Error("profile_namespace_refused");
     if (!managedNamespaces.has(namespace) && managedNamespaces.size >= 128) throw Error("profile_namespace_limit");
     managedNamespaces.add(namespace);
+    if (!["stopped", "staged"].includes(value.state)) ownerStops.delete(value.profileId);
     if (value.state !== "active") return { failed: profileRefusal(PROFILE_STATE_CODE[value.state], context), state: value.state, profileId: value.profileId };
     const authority = profileAuthority(value.authority, actor, assistantId, value.profileId);
     profileScopes.set(clientId, authority); while (profileScopes.size > 32) profileScopes.delete(profileScopes.keys().next().value);
@@ -834,7 +890,7 @@ async function ensureRelay(context) {
     // A managed profile that is not active says nothing about whether the desktop app runs, so the probe is asked
     // once: with the app closed (online false, or no payload) the agent hears it is not running, as before the app
     // ever ran. An online answer, or a probe that failed, keeps the state's own sentence. Only the online answer
-    // marks the refusal held (review RVQUITSTART2 F3): the browser was reached, so tools/list may keep the client's
+    // marks the refusal held: the browser was reached, so tools/list may keep the client's
     // last tools. A /resolve that itself failed (no state) never asked the probe, so its refusal is not held.
     if (profile.state) {
       const host = await relayHostOnline(context);
@@ -996,12 +1052,63 @@ function withProfileRefusal(message, context) {
 // ─── Mode resolution: local, then relay, then offline ────────────────────────
 
 const resolving = new Map();
+let listSeq = 0;
+let lookedTurn = null; // the last verified turn whose route was resolved
 function resolveMode(context = readManagedContext()) {
   // Refuse this request without changing the host mode or triggering a probe.
   if (context?.valid === false) return Promise.resolve({ mode: "offline", refusal: context });
+  if (context?.turnId) lookedTurn = context.turnId;
   const key = relayClientId(context);
   if (!resolving.has(key)) resolving.set(key, doResolveMode(context).finally(() => resolving.delete(key)));
   return resolving.get(key);
+}
+
+/** One message to the browser a resolve found: its temporary page's ticket, its managed writer, or the plain relay. */
+async function relayMessage(relay, body, signal, context, pending) {
+  if (!relay.preview) return relaySend(body, signal, context, pending);
+  // A temporary page has no profile writer. Only the original joined
+  // desktop and session can receive the next call.
+  const response = await profileFetch("/preview", { assistantId: Number(RELAY.assistantId),
+    ticket: relay.preview, message: body }, signal, context, 8 * 1024 * 1024 + 64 * 1024)
+    .catch(() => { signal?.throwIfAborted(); return null; });
+  if (ownerStopped(response)) return stoppedAnswer();
+  if (response?.status >= 200 && response.status < 300 && response.payload.status === "done" &&
+      response.payload.message?.id === body.id) return { ok: true, message: response.payload.message };
+  return { ok: false, ...profileRefusal("browser_profile_unavailable", context) };
+}
+
+/** The tools of the browser a resolve found, asked once per connection; null when it answers none. */
+async function browserTools(r, context) {
+  const door = r.mode === "local" ? r.up : r.relay;
+  if (door.tools) return door.tools;
+  door.listing ||= (async () => {
+    const body = { jsonrpc: "2.0", id: `shim-list-${++listSeq}`, method: "tools/list", params: {} };
+    const answer = r.mode === "local" ? (await post(body, r.up)).payload : (await relayMessage(r.relay, body, undefined, context)).message;
+    const tools = withoutProfileTools(answer, r.mode)?.result?.tools;
+    door.tools = Array.isArray(tools) ? tools : null;
+  })().catch(() => {}).finally(() => { door.listing = null; });
+  await door.listing;
+  return door.tools || null;
+}
+
+/**
+ * Resolves a verified sender's route and tells the client when its list changed. A tool call, the probe and the look
+ * at a new turn come through here; tools/list answers the list itself. A context that is not verified tells nothing.
+ */
+async function resolveAndTell(context = readManagedContext()) {
+  const r = await resolveMode(context);
+  if (r.refusal === CONTEXT_REFUSAL) return r;
+  if (r.mode === "offline") {
+    // No refusal is the one certain answer that nothing can be opened: the probe found no desktop app.
+    tellListChange(offlineTools(r.refusal, context), { live: false, exact: !r.refusal, context });
+    return r;
+  }
+  // A client that never listed holds nothing to compare, so no list is fetched for it: the open tool, which every
+  // browser has, stands for the browser's tools.
+  const tools = listed ? await browserTools(r, context) : told.live ? null : [PROFILE_OPEN_TOOL];
+  if (tools) tellListChange(tools, { live: true, exact: true, context });
+  else if (foreignList(context)) tellListChange([OFFLINE_TOOL], { live: false, exact: true, context });
+  return r;
 }
 
 async function doResolveMode(context) {
@@ -1009,7 +1116,7 @@ async function doResolveMode(context) {
   if (doc) {
     const up = await ensureLocal(doc);
     if (up) {
-      setMode("local");
+      mode = "local";
       return { mode: "local", up };
     }
   }
@@ -1018,24 +1125,74 @@ async function doResolveMode(context) {
   if (RELAY) {
     const r = await ensureRelay(context);
     if (r.relay) {
-      setMode("relay");
+      mode = "relay";
       return { mode: "relay", relay: r.relay };
     }
     refusal = r.refusal;
   }
   relayConnections.delete(relayClientId(context));
-  setMode("offline");
+  mode = "offline";
   return { mode: "offline", refusal };
 }
 
 // While a host is missing, look for it so the tools appear without a request.
-// Also retry a missed reconnect notice on the next live tick if the client stays idle.
+// Also look again while the list a client was answered holds no browser tools, so a reconnect it missed is announced
+// though it stays idle.
 const probe = setInterval(() => {
-  if ((mode !== "offline" && !retryListChange) || !clientInfo) return;
+  if (!clientInfo || (mode !== "offline" && (told.live || !listed))) return;
   if (!RELAY && !readDiscovery()) return;
-  resolveMode().catch(() => {});
+  resolveAndTell().catch(() => {});
 }, RELAY_PROBE_MS);
 probe.unref();
+
+// A session that starts between turns is shown the status tool alone, and the probe finds a verified sender only when
+// a tick lands inside a turn. So while the client holds no browser tools, each verified turn is looked at once as it
+// starts. The same while the client holds a list made in a share recipient's turn: the moment their turn is over (its
+// marker closed, or another turn written over it, a waiting message of the owner's say) the list is taken back, the
+// status tool alone and told, before anything is asked, and the listing that notice brings is answered for the turn
+// running now, with no wait for the next look. So the next person's turn never starts on it. An unverified context is
+// only read here: nothing is asked or opened for it, and the only thing ever told is that narrower list.
+if (MANAGED_CONTEXT_REQUIRED && RELAY) {
+  const TAKEN = [OFFLINE_TOOL];
+  const takeBack = () => {
+    told = { tools: TAKEN, live: false, clientId: null, host: null, answered: false };
+    lookedTurn = null;
+    write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+  };
+  const look = () => {
+    if (told.live && told.host === null) return;
+    const context = readManagedContext();
+    if (!context.valid) {
+      if (told.host !== null) takeBack();
+      return;
+    }
+    watchFolder(context.markerPath);
+    if (foreignList(context)) takeBack();
+    if (context.turnId === lookedTurn) return;
+    // A list taken back and not listed since: the client lists for that notice, and is answered for this turn.
+    if (told.tools === TAKEN && !told.answered) lookedTurn = context.turnId;
+    else resolveAndTell(context).catch(() => {});
+  };
+  // While the client holds a recipient's list, the turn's own files are watched, so the end of their turn, or another
+  // turn written over it, is seen as it is written and not up to a second later. Only those two file names count.
+  const watching = new Map(); // folder -> the file names in it that count
+  const watchFolder = file => {
+    if (!CONTEXT_WATCH_FILES || typeof file !== "string" || !file) return;
+    const folder = path.dirname(file), name = path.basename(file), names = watching.get(folder);
+    if (names) { if (names.size < 4) names.add(name); return; }
+    if (watching.size >= 4) return;
+    try {
+      const counted = new Set([name]);
+      const watcher = fs.watch(folder, { persistent: false }, (_event, changed) => {
+        if (told.host !== null && (!changed || counted.has(String(changed)))) look();
+      });
+      watcher.on("error", () => { watcher.close(); watching.delete(folder); });
+      watching.set(folder, counted);
+    } catch {}
+  };
+  watchFolder(process.env.HOAI_RELAY_CONTEXT_FILE);
+  setInterval(look, CONTEXT_WATCH_MS).unref();
+}
 
 // ─── The stdio side ──────────────────────────────────────────────────────────
 
@@ -1131,7 +1288,6 @@ async function handle(msg, entry) {
   const context = entry?.context ?? readManagedContext();
   const send = response => {
     if (entry?.cancelled) return;
-    if (method === "tools/list" && Array.isArray(response.result?.tools)) advertisedTools = response.result.tools;
     // Only a dispatched tool call carries the basis. Add advice once, after any retries.
     const mode = entry?.destination?.mode;
     const advise = method === "tools/call" && context?.mixedTurn && (mode === "profile" || mode === "relay");
@@ -1142,7 +1298,7 @@ async function handle(msg, entry) {
   const signal = entry?.controller.signal;
   const resolveRequestMode = async () => {
     signal?.throwIfAborted();
-    const resolved = await resolveMode(context);
+    const resolved = await (method === "tools/call" ? resolveAndTell(context) : resolveMode(context));
     signal?.throwIfAborted();
     return resolved;
   };
@@ -1155,20 +1311,10 @@ async function handle(msg, entry) {
   };
   const relayRequest = async (relay, body) => {
     signal?.throwIfAborted();
-    if (relay.preview) {
-      // A temporary page has no profile writer. Only the original joined
-      // desktop and session can receive the next call.
-      const response = await profileFetch("/preview", { assistantId: Number(RELAY.assistantId),
-        ticket: relay.preview, message: body }, signal, context, 8 * 1024 * 1024 + 64 * 1024)
-        .catch(() => { signal?.throwIfAborted(); return null; });
-      if (ownerStopped(response)) return stoppedAnswer();
-      if (response?.status >= 200 && response.status < 300 && response.payload.status === "done" &&
-          response.payload.message?.id === body.id) return { ok: true, message: response.payload.message };
-      return { ok: false, ...profileRefusal("browser_profile_unavailable", context) };
-    }
+    if (relay.preview) return relayMessage(relay, body, signal, context);
     const authority = profileScopes.get(relayClientId(context));
     if (entry) entry.destination = authority ? { mode: "profile", context, authority, clientId: relayClientId(context), rpcId: null } : { mode: "relay", context };
-    return relaySend(body, signal, context, rpcId => { if (entry?.destination?.mode === "profile" && entry.destination.authority === authority) entry.destination.rpcId = rpcId; });
+    return relayMessage(relay, body, signal, context, rpcId => { if (entry?.destination?.mode === "profile" && entry.destination.authority === authority) entry.destination.rpcId = rpcId; });
   };
   if (method === "initialize") {
     clientInfo = params?.clientInfo || null;
@@ -1189,48 +1335,77 @@ async function handle(msg, entry) {
   if (method === "ping") return reply({});
   if (method === "tools/list") {
     const r = await resolveRequestMode();
+    // What this answer shows the client; a cancelled request shows it nothing.
+    const shown = (tools, live, clientId = relayClientId(context), host = listAuthor(tools, context)) => {
+      if (entry?.cancelled) return;
+      told = { tools, live, clientId, host, answered: true };
+      listed = true;
+    };
+    const show = (tools, live, clientId, host) => { shown(tools, live, clientId, host); return reply({ tools }); };
+    // A listing made for a share recipient that is answered once their turn is over (their own browser, or HOAI, took
+    // a while: the managed route waits minutes for an answer) is not given to the client, or the turn running now would
+    // start on that person's names and words. The client gets the status tool alone, and the turn running now is looked
+    // at once, which tells its own list when it has one. One look for each such
+    // listing, never a retry. `late()` is the context now when the listing is late, else null.
+    const late = () => {
+      const host = listHost(context);
+      if (host === null) return null;
+      const now = readManagedContext();
+      return listHost(now) !== host ? now : null;
+    };
+    const instead = now => {
+      show([OFFLINE_TOOL], false, null, null);
+      if (now.valid && !entry?.cancelled) resolveAndTell(now).catch(() => {});
+    };
+    // Without a verified sender the client gets the list it already has. A list that was announced and not asked for
+    // before the turn ended is not shown now: the next verified look finds it still missing and announces it again.
+    // A list made in a share recipient's turn stays marked theirs, so the look takes it back.
     if (r.refusal === CONTEXT_REFUSAL) {
-      // A reconnect can finish after the turn ends. If the client missed the new
-      // list, announce it once more on the next verified resolve.
-      if (advertisedTools === null && mode !== "offline") retryListChange = true;
-      return reply({ tools: advertisedTools ?? [OFFLINE_TOOL] });
+      if (told.answered) return show(told.tools, told.live, told.clientId, told.host);
+      lookedTurn = null;
+      return show([OFFLINE_TOOL], false, null, null);
     }
-    // Offline only because of the managed browser's own state on a browser that was reached (refusal.held: the host
-    // probe said online, or the host answered the initialize; a desktop app the probe says is not running gave no
-    // refusal) keeps the tools this client last held, so a reopened browser needs no list change. Any other profile
-    // refusal, a /resolve that itself failed included (review RVQUITSTART2 F3), is the status tool alone.
-    if (r.mode === "offline") return reply({ tools: r.refusal?.held ? relayToolLists.get(relayClientId(context)) || (r.refusal.canOpen ? [PROFILE_REFUSED_TOOL, PROFILE_OPEN_TOOL] : [PROFILE_REFUSED_TOOL]) : [r.refusal?.profile ? PROFILE_REFUSED_TOOL : OFFLINE_TOOL] });
+    if (r.mode === "offline") {
+      const tools = offlineTools(r.refusal, context), now = late();
+      return now ? instead(now) : show(tools, tools === relayToolLists.get(relayClientId(context)));
+    }
     if (r.mode === "local") {
       const list = { jsonrpc: "2.0", id, method, params: params || {} };
-      let res = await localRequest(list, r.up);
+      let up = r.up, res = await localRequest(list, up);
       if (invalidLocalSession(res)) {
         const fresh = await resolveRequestMode();
-        if (fresh.mode === "local") res = await localRequest(list, fresh.up);
+        if (fresh.mode === "local") res = await localRequest(list, up = fresh.up);
       }
       if (!res?.payload) {
         upstream = null;
-        return reply({ tools: [OFFLINE_TOOL] });
+        return show([OFFLINE_TOOL], false);
       }
-      return send({ ...withoutProfileTools(res.payload, "local"), id });
+      const served = withoutProfileTools(res.payload, "local");
+      if (Array.isArray(served.result?.tools)) shown(up.tools = served.result.tools, true);
+      return send({ ...served, id });
     }
     const res = await relayRequest(r.relay, { jsonrpc: "2.0", id, method, params: params || {} });
     if (!res.ok || !res.message || !res.message.result) {
+      r.relay.tools = null; // announced again only once it lists something
       dropRelay(res.code, context);
-      if (!relayConnections.has(relayClientId(context))) setMode("offline");
-      return reply({ tools: [OFFLINE_TOOL] });
+      if (!relayConnections.has(relayClientId(context))) mode = "offline";
+      return show([OFFLINE_TOOL], false);
     }
-    const served = withoutProfileTools(res.message, "relay");
+    const served = withoutProfileTools(res.message, "relay"), now = late();
     if (Array.isArray(served.result?.tools)) {
       const clientId = relayClientId(context);
+      r.relay.tools = served.result.tools;
+      if (!now) shown(served.result.tools, true);
       relayToolLists.delete(clientId); relayToolLists.set(clientId, served.result.tools);
       while (relayToolLists.size > 32) relayToolLists.delete(relayToolLists.keys().next().value);
     }
-    return send({ ...served, id });
+    return now ? instead(now) : send({ ...served, id });
   }
   if (method === "tools/call") {
     if (context?.valid !== false && refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
     const r = await resolveRequestMode();
     if (r.refusal?.canOpen && params?.name === "hoai_browser_status") {
+      if (ownerStops.has(r.refusal.profileId)) return reply({ content: [{ type: "text", text: `${OWNER_STOPPED}. Ask them before you call hoai_browser_open_session again.` }] });
       return reply({ content: [{ type: "text", text: "browser_profile_restart_review_required: Your browser is closed. Call hoai_browser_open_session to open it." }] });
     }
     // No writer exists for a first open or after an update. Only the
@@ -1243,6 +1418,7 @@ async function handle(msg, entry) {
       const result = started?.payload;
       if (started?.status === 403 && (result.message === OWNER_STOPPED ||
           result.message === "Update the desktop app before opening this browser.")) {
+        if (result.message === OWNER_STOPPED && r.refusal?.profileId) ownerStops.add(r.refusal.profileId);
         return reply({ content: [{ type: "text", text: result.message }], isError: true });
       }
       // A typed desktop refusal is already an answer, even if an older
@@ -1260,7 +1436,7 @@ async function handle(msg, entry) {
         if (PROFILE_UUID.test(result.preview) && result.profileId === (r.refusal?.profileId || r.relay?.profileId) && PROFILE_UUID.test(result.profileId)) {
           relayConnections.set(relayClientId(context), { initialized: true, preview: result.preview, profileId: result.profileId });
           while (relayConnections.size > 32) relayConnections.delete(relayConnections.keys().next().value);
-          setMode("relay");
+          await resolveRequestMode();
           return reply({ content: [{ type: "text", text: "Your temporary browser is open." }] });
         }
         if (result.ordinary === true) return reply({ content: [{ type: "text", text: "Your browser is open." }] });
@@ -1326,7 +1502,9 @@ async function handle(msg, entry) {
     if (await heldCancelled("relay")) return;
     if (!res.ok) {
       dropRelay(res.code, context);
-      if (!relayConnections.has(relayClientId(context))) setMode("offline");
+      if (!relayConnections.has(relayClientId(context))) mode = "offline";
+      // Only an app that is gone is told now. A dropped connection may be back at the next resolve, which compares.
+      if (hostAbsent(res)) tellListChange([OFFLINE_TOOL], { live: false, exact: true, context });
       const text = context?.recipient && Object.hasOwn(RECIPIENT_RELAY_ERROR_TEXT, res.code) ? RECIPIENT_RELAY_ERROR_TEXT[res.code] : res.text;
       return reply({ content: [{ type: "text", text }], isError: params?.name !== "hoai_browser_status" || !hostAbsent(res) });
     }

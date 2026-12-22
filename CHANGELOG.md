@@ -1,0 +1,10 @@
+# Changelog
+
+Changes to the package, newest first, in plain words. This list starts at
+0.21.10; for earlier versions see the commit history.
+
+## 0.21.10
+
+- Browser helper updated. Nothing changes in how you use your agent.
+- On Windows, a browser file that is busy for a moment no longer stops a
+  message or the agent.
