@@ -1,18 +1,14 @@
 {
   "file": "vendor/hoai-browser-mcp.mjs",
   "source": "BGOS: frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs",
-  "sha256": "4096596f76720cbbaf47869258c515ff49092395735ce51d73c9fc8467020d7b",
-  "vendoredAt": "2026-12-20",
-  "why": "Keep tools available after a sender refusal, retry reconnect notices and honor signed tap windows.",
+  "sha256": "62cf7eb413942922b80e2fc22b8db7de5b924d0d9a0d5ab86c9884567920bf6c",
+  "vendoredAt": "2026-12-22",
+  "why": "The shim announces a changed tool list in the next live turn, so a client that reloads its list on that notice gains the browser's open tool. A list that did not change is not announced, a share recipient's list never stays for the owner (taken back the moment their turn is over), and the status says when the owner stopped the browser.",
   "howToUpdate": "docs/vendoring-the-hoai-browser-shim.md",
   "pluginRepository": "BrandGrowthOS/bgos-claude-plugin",
-  "pluginRef": "267c17798d3cb2109b4ccc09a352a44b9ba5ccaf",
+  "pluginRef": "de9e227e08cf848ca732ea9a4b9a54dd15f68f1d",
   "pluginPath": "bin/hoai-browser-mcp.mjs",
   "crossTreeCheck": "HOAI_BROWSER_SHIM_SOURCE=<path to the BGOS shim> npx vitest run test/browser-shim-vendor.spec.ts",
-  "alsoVendoredBy": "The plugin ships the same bytes with a recorded patch against its earlier source.",
-  "sourceCommit": "3da534790a90adbd33d6e3b649bd85517c1dfe4a",
-  "pluginPatchBase": {
-    "sourceCommit": "3374dce08b868d3052858b2271ded10c85ba352a",
-    "sourceSha256": "ec879479f0d0f3058a519511e1f8c5f92df21e447de632ff11a5aea88b3e8551"
-  }
+  "alsoVendoredBy": "The plugin ships the same bytes from the same source commit.",
+  "sourceCommit": "f275ace39cbf81ac016db55f4ac7a7b881709f29"
 }

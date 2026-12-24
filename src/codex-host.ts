@@ -1747,7 +1747,13 @@ export class CodexHost {
     };
     const browser = this.browserConfig(chatId);
     const config: Record<string, unknown> = browser.config;
-    const cancelStartup = browser.scope.begin(readOnly ? null : callbacks.browserActor, input);
+    let cancelStartup: (forgetActor?: boolean) => void;
+    try {
+      cancelStartup = browser.scope.begin(readOnly ? null : callbacks.browserActor, input);
+    } catch (error) {
+      browser.scope.dispose();
+      throw error;
+    }
     const abortStartup = () => cancelStartup(true);
     callbacks.signal?.addEventListener("abort", abortStartup, { once: true });
     if (callbacks.signal?.aborted) abortStartup();
@@ -2064,8 +2070,13 @@ export class CodexHost {
       if (Object.keys(config).length > 0) params.config = config;
       // MCP discovery happens during thread creation, before turn/start.
       if (initial) {
-        const cleanup = browser.scope.begin(initial.actor, initial.input);
-        initial.onCleanup?.(() => cleanup(true));
+        try {
+          const cleanup = browser.scope.begin(initial.actor, initial.input);
+          initial.onCleanup?.(() => cleanup(true));
+        } catch (error) {
+          drop();
+          throw error;
+        }
       }
       const result = await (threadId
         ? this.server.request("thread/resume", {
@@ -2212,7 +2223,12 @@ export class CodexHost {
           if (!prior.handedOff.has(itemId)) turn.images.set(itemId, image);
       prior?.release?.();
       this.active.set(id, turn);
-      endBrowser = this.browserContexts.get(id)?.begin(callbacks.browserActor, input) ?? (() => {});
+      try {
+        endBrowser = this.browserContexts.get(id)?.begin(callbacks.browserActor, input) ?? (() => {});
+      } catch (error) {
+        turn.finish(this.failedStart(id, turn, error));
+        return;
+      }
       void this.server
         .request(
           callbacks.reviewTarget ? "review/start" : "turn/start",
@@ -2974,7 +2990,13 @@ export class CodexHost {
     }
     if (!adopted) return;
     const { callbacks, deliver } = adopted;
-    const endBrowser = this.browserContexts.get(threadId)?.continue() ?? (() => {});
+    let endBrowser = () => {};
+    try {
+      endBrowser = this.browserContexts.get(threadId)?.continue() ?? endBrowser;
+    } catch {
+      // Codex is already running this turn, so its rows and its answer still
+      // have to reach the chat. It goes on without the browser.
+    }
     let settled = false;
     const tick = setInterval(() => callbacks.onTick?.(), 4000);
     const forget = () => {
