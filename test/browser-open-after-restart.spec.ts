@@ -449,7 +449,7 @@ test('after an owner Stop and a restart: one open is refused, then the status sa
   const refused = await call(f, 'hoai_browser_open_session')
   assert.equal(refused.result?.isError, true)
   assert.equal(text(refused), 'Your owner stopped this browser; they can open it again from the pane')
-  const stopped = 'Your owner stopped this browser; they can open it again from the pane. Ask them before you call hoai_browser_open_session again.'
+  const stopped = 'Your owner had stopped this browser when you tried to open it. If they have let you browse since, call hoai_browser_open_session once; if not, ask them first.'
   for (let n = 0; n < 3; n++) {
     f.turn(false); f.turn(true)
     await wait(1_300)
@@ -462,6 +462,20 @@ test('after an owner Stop and a restart: one open is refused, then the status sa
   await call(f, 'hoai_browser_status')
   f.state.writer = 'stopped'
   assert.match(text(await call(f, 'hoai_browser_status')), /Call hoai_browser_open_session to open it/)
+})
+
+// The pane can lift the Stop and leave the browser closed, so /resolve says "stopped" before and after. The status must
+// not say the Stop still holds, and it names the call that works now.
+test('an owner Stop lifted without opening the browser: the status never says it still holds, and one open works', async t => {
+  const f = await rig(t, 'stopped', { probeMs: NO_PROBE })
+  f.state.canOpen = true; f.state.stopped = true
+  assert.equal(text(await call(f, 'hoai_browser_open_session')), 'Your owner stopped this browser; they can open it again from the pane')
+  f.state.stopped = false
+  f.turn(false); f.turn(true)
+  const status = text(await call(f, 'hoai_browser_status'))
+  assert.doesNotMatch(status, /Your owner stopped this browser|Ask them before/, 'the Stop is over')
+  assert.match(status, /If they have let you browse since, call hoai_browser_open_session once/)
+  assert.equal(text(await call(f, 'hoai_browser_open_session')), 'Your browser is open. Use browser_tabs to see your pages.')
 })
 
 // A recipient's browser that keeps the owner's tool names and writes only its own words, and a listing made in a

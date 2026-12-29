@@ -293,8 +293,10 @@ const relayToolLists = new Map();
 let told = { tools: [OFFLINE_TOOL], live: false, clientId: null, host: null, answered: true };
 let listed = false; // this client was answered a list at least once
 // Profiles whose owner pressed Stop, as the agent's own open was told. /resolve says only "stopped", so this is the one
-// way the status can say so. Forgotten once a /resolve shows the profile in any other state.
+// way the status can say so. Forgotten once a /resolve shows the profile in any other state, or an open works. The owner
+// can lift a Stop with the browser still closed, and nothing tells the shim, so the words are true before and after.
 const ownerStops = new Set();
+const OWNER_STOPPED_EARLIER = "Your owner had stopped this browser when you tried to open it. If they have let you browse since, call hoai_browser_open_session once; if not, ask them first.";
 let clientInfo = null;
 let clientProtocol = PROTOCOL_VERSION;
 let initSeq = 0;
@@ -1274,6 +1276,16 @@ async function cancelRequest(notification) {
   }
 }
 
+/** The answer of `work`, or a rejection as soon as the request is cancelled. `work` itself is not stopped. */
+function untilCancelled(work, signal) {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 function withTurnNotice(response) {
   const text = "This turn also carried someone else's message. If this does not go through, end your turn and ask your owner to send the request again on its own.";
   if (response.error) return { ...response, error: { ...response.error, message: response.error.message ? response.error.message + "\n" + text : text } };
@@ -1298,7 +1310,9 @@ async function handle(msg, entry) {
   const signal = entry?.controller.signal;
   const resolveRequestMode = async () => {
     signal?.throwIfAborted();
-    const resolved = await (method === "tools/call" ? resolveAndTell(context) : resolveMode(context));
+    // A cancel ends this request's wait, so the requests queued behind it go on. The look itself runs to its end and
+    // still tells the client its list: a first call may wait here for a slow browser's tools.
+    const resolved = await untilCancelled(method === "tools/call" ? resolveAndTell(context) : resolveMode(context), signal);
     signal?.throwIfAborted();
     return resolved;
   };
@@ -1405,7 +1419,7 @@ async function handle(msg, entry) {
     if (context?.valid !== false && refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
     const r = await resolveRequestMode();
     if (r.refusal?.canOpen && params?.name === "hoai_browser_status") {
-      if (ownerStops.has(r.refusal.profileId)) return reply({ content: [{ type: "text", text: `${OWNER_STOPPED}. Ask them before you call hoai_browser_open_session again.` }] });
+      if (ownerStops.has(r.refusal.profileId)) return reply({ content: [{ type: "text", text: OWNER_STOPPED_EARLIER }] });
       return reply({ content: [{ type: "text", text: "browser_profile_restart_review_required: Your browser is closed. Call hoai_browser_open_session to open it." }] });
     }
     // No writer exists for a first open or after an update. Only the
@@ -1433,6 +1447,7 @@ async function handle(msg, entry) {
         return reply({ content: [{ type: "text", text: result.refusal }], isError: true });
       }
       if (started?.status >= 200 && started.status < 300 && result.opened === true) {
+        ownerStops.delete(r.refusal?.profileId); // a temporary browser leaves the profile "stopped" in /resolve
         if (PROFILE_UUID.test(result.preview) && result.profileId === (r.refusal?.profileId || r.relay?.profileId) && PROFILE_UUID.test(result.profileId)) {
           relayConnections.set(relayClientId(context), { initialized: true, preview: result.preview, profileId: result.profileId });
           while (relayConnections.size > 32) relayConnections.delete(relayConnections.keys().next().value);
