@@ -1,14 +1,14 @@
 {
   "file": "vendor/hoai-browser-mcp.mjs",
   "source": "BGOS: frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs",
-  "sha256": "62cf7eb413942922b80e2fc22b8db7de5b924d0d9a0d5ab86c9884567920bf6c",
-  "vendoredAt": "2026-12-22",
-  "why": "The shim announces a changed tool list in the next live turn, so a client that reloads its list on that notice gains the browser's open tool. A list that did not change is not announced, a share recipient's list never stays for the owner (taken back the moment their turn is over), and the status says when the owner stopped the browser.",
+  "sha256": "8b60a96020f75ca0686a5d08ef1ad9e49e5ebff5ed02b688ea90ea39fb1d6cc6",
+  "vendoredAt": "2026-12-31",
+  "why": "Show Open when a signed turn begins. Keep each call on its original browser, even during another turn. End the helper cleanly on Windows after the client disconnects. Collect a ready browser response immediately. Keep cancellation available while a tool list or page action is pending.",
   "howToUpdate": "docs/vendoring-the-hoai-browser-shim.md",
   "pluginRepository": "BrandGrowthOS/bgos-claude-plugin",
-  "pluginRef": "de9e227e08cf848ca732ea9a4b9a54dd15f68f1d",
+  "pluginRef": "12bf25be12173d24db4cc6db5416e0087c2b8498",
   "pluginPath": "bin/hoai-browser-mcp.mjs",
   "crossTreeCheck": "HOAI_BROWSER_SHIM_SOURCE=<path to the BGOS shim> npx vitest run test/browser-shim-vendor.spec.ts",
   "alsoVendoredBy": "The plugin ships the same bytes from the same source commit.",
-  "sourceCommit": "f275ace39cbf81ac016db55f4ac7a7b881709f29"
+  "sourceCommit": "e0dc2d4d9b106c28e0e081a57029b55b4cb1f3a2"
 }

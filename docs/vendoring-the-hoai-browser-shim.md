@@ -87,6 +87,14 @@ PRs when changing the shim; an unmerged companion can leave that check red.
 
 ## Managed recipient context scope
 
+Paired threads publish `HOAI_RELAY_PROFILE_SYNC` with a matching owner,
+context file and process ID. The helper checks the live signed sender before
+using the profile route. The browser stays closed until an explicit Open.
+An unmanaged reply permits the ordinary route for a new browser. A failed
+lookup or a change from managed to unmanaged cannot select another browser.
+The launcher tests in `test/browser-profile-caller.spec.ts` run the bundled
+helper using the actual thread configuration and a disposable server.
+
 The bundled shim accepts a signed managed turn context when its launcher sets
 `HOAI_RELAY_CONTEXT_FILE`, `HOAI_RELAY_OWNER_USER_ID` and
 `HOAI_RELAY_CLIENT_PID`. It then forces relay routing, validates the live signed

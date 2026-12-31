@@ -54,6 +54,9 @@ const RELAY_WAIT_MS = 45_000;
 // Longer than any engine timeout (navigation 30 s, browser_wait_for 30 s).
 const RELAY_TOTAL_MS = Number(process.env.HOAI_RELAY_TOTAL_MS) || 180_000;
 const RELAY_PROBE_MS = Number(process.env.HOAI_RELAY_PROBE_MS) || 20_000;
+// A managed poll is answered as soon as the desktop finishes. Leave at
+// least half the HTTP deadline for the network and the final owner check.
+const PROFILE_WAIT_MS = Math.max(1, Math.min(10_000, Math.floor(RELAY_PROBE_MS / 2)));
 // While the client was shown no browser tools, the turn's signed context file is read this often (a local read, no
 // request), so a turn that starts is looked at once, within a second, and not on a probe that happens to land inside it.
 const CONTEXT_WATCH_MS = Number(process.env.HOAI_RELAY_CONTEXT_WATCH_MS) || 1_000;
@@ -279,7 +282,6 @@ const CONTEXT_REFUSAL = Object.freeze({ valid: false, code: "acting_context_unav
 let mode = "offline"; // offline | local | relay
 let upstream = null; // local: { url, token, sessionId, initialized, instructions }
 const relayConnections = new Map(); // actor/chat/session clientId -> initialized relay
-const profileScopes = new Map(); // verified client -> current exact authority
 const managedNamespaces = new Set(); // No fallback after this process saw a namespace.
 // The last relay tool list each verified client was served. While its managed browser is closed on a desktop app that
 // is reachable, tools/list answers this list (mission 450 goal 2): the agent's own close no longer takes its tools away
@@ -293,8 +295,10 @@ const relayToolLists = new Map();
 let told = { tools: [OFFLINE_TOOL], live: false, clientId: null, host: null, answered: true };
 let listed = false; // this client was answered a list at least once
 // Profiles whose owner pressed Stop, as the agent's own open was told. /resolve says only "stopped", so this is the one
-// way the status can say so. Forgotten once a /resolve shows the profile in any other state.
+// way the status can say so. Forgotten once a /resolve shows the profile in any other state, or an open works. The owner
+// can lift a Stop with the browser still closed, and nothing tells the shim, so the words are true before and after.
 const ownerStops = new Set();
+const OWNER_STOPPED_EARLIER = "Your owner had stopped this browser when you tried to open it. If they have let you browse since, call hoai_browser_open_session once; if not, ask them first.";
 let clientInfo = null;
 let clientProtocol = PROTOCOL_VERSION;
 let initSeq = 0;
@@ -396,7 +400,16 @@ function readDiscovery() {
   return null;
 }
 
+// Include probes, redirects and background discovery, which can outlive
+// the request that started them. Older Node versions keep immediate exit.
+const disconnect = process.platform === "win32" && typeof AbortSignal.any === "function" ? new AbortController() : null;
+function untilDisconnect(signal) {
+  if (!disconnect) return signal;
+  disconnect.signal.throwIfAborted();
+  return signal ? AbortSignal.any([signal, disconnect.signal]) : disconnect.signal;
+}
 function write(msg) {
+  if (disconnect?.signal.aborted) return;
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
@@ -458,7 +471,7 @@ function tellListChange(tools, { live, exact, context }) {
 async function post(body, { url, token, sessionId }, signal) {
   const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` };
   if (sessionId) headers["mcp-session-id"] = sessionId;
-  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: untilDisconnect(signal) });
   const sid = res.headers.get("mcp-session-id");
   const ctype = res.headers.get("content-type") || "";
   let payload = null;
@@ -516,7 +529,7 @@ async function ensureLocal(doc) {
 async function relayFetch(method, pathname, body, signal, context) {
   const headers = { Accept: "application/json", ...RELAY.headers, ...context?.headers };
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(RELAY.backendUrl + pathname, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
+  const res = await fetch(RELAY.backendUrl + pathname, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: untilDisconnect(signal) });
   let payload = null;
   const text = await res.text();
   if (text) {
@@ -549,7 +562,7 @@ async function profileFetch(route, body, signal, context, maximum = 64 * 1024) {
   let reader;
   try {
     const response = await fetch(new URL(PROFILE_PATH + route, base.origin), { method: "POST", headers: { Accept: "application/json", "Accept-Encoding": "identity", "Content-Type": "application/json", "X-BGOS-Pairing": pairing, ...(acting ? { "X-BGOS-Acting-User": acting } : {}) },
-      body: JSON.stringify(body), signal: controller.signal, redirect: "error", credentials: "omit", cache: "no-store" });
+      body: JSON.stringify(body), signal: untilDisconnect(controller.signal), redirect: "error", credentials: "omit", cache: "no-store" });
     reader = response.body.getReader(); const chunks = []; let length = 0;
     for (;;) { const { value, done } = await reader.read(); if (done) break; if ((length += value.byteLength) > maximum) { await reader.cancel(); throw Error("profile_response_too_large"); } chunks.push(value); }
     const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
@@ -563,7 +576,6 @@ function profileRefusal(code, context) {
 }
 async function discoverProfile(context) {
   if (!PROFILE_DISCOVERY) return null;
-  const clientId = relayClientId(context); profileScopes.delete(clientId);
   try {
     const assistantId = Number(RELAY.assistantId);
     if (!Number.isSafeInteger(assistantId) || assistantId < 1) throw Error("profile_assistant_refused");
@@ -583,7 +595,6 @@ async function discoverProfile(context) {
     if (!["stopped", "staged"].includes(value.state)) ownerStops.delete(value.profileId);
     if (value.state !== "active") return { failed: profileRefusal(PROFILE_STATE_CODE[value.state], context), state: value.state, profileId: value.profileId };
     const authority = profileAuthority(value.authority, actor, assistantId, value.profileId);
-    profileScopes.set(clientId, authority); while (profileScopes.size > 32) profileScopes.delete(profileScopes.keys().next().value);
     return { authority };
   } catch (error) { return { failed: profileRefusal(error?.profileCode || "browser_profile_unavailable", context) }; }
 }
@@ -629,19 +640,32 @@ async function profileSend(message, signal, context, authority, pending) {
 }
 async function profileSendInTurn(message, signal, context, authority, pending) {
   const clientId = relayClientId(context), scope = { assistantId: authority.assistantId, clientId, authority, waitMs: 0 };
-  const call = () => ({ ...scope, message, basis: turnBasis(context) });
+  // Page actions need their cancellation id straight away. Discovery can
+  // wait for its answer on the first request, without a second round trip.
+  const call = () => ({ ...scope, waitMs: pending || message.method === "tools/call" ? 0 : PROFILE_WAIT_MS, message, basis: turnBasis(context) });
   let sent = false, dispatched = false, busySince = null, busyWait = BUSY_FIRST_WAIT_MS;
   try {
     signal?.throwIfAborted();
     const started = Date.now(); sent = true;
+    let pollStarted = null;
     let response = await profileFetch("/call", call(), signal, context, 8 * 1024 * 1024 + 64 * 1024);
     for (;;) {
       if (response.status >= 200 && response.status < 300 && response.payload.status === "done") return { ok: true, message: response.payload.message || {} };
       if (response.status >= 200 && response.status < 300 && response.payload.status === "pending" && PROFILE_UUID.test(response.payload.rpcId)) {
         const rpcId = response.payload.rpcId; pending?.(rpcId); dispatched = true;
         if (Date.now() - started > RELAY_TOTAL_MS) throw Error("profile_result_timeout");
-        await sleep(Math.max(25, Math.min(2000, Number(response.payload.pollAfterMs) || 250)), signal);
-        response = await profileFetch(`/${rpcId}/poll`, scope, signal, context, 8 * 1024 * 1024 + 64 * 1024); continue;
+        // Subscribe immediately. A server that answers pending early must
+        // still get its backoff, but time already spent waiting counts.
+        if (pollStarted !== null) {
+          const interval = Math.max(25, Math.min(2000, Number(response.payload.pollAfterMs) || 250));
+          const delay = interval - Math.max(0, Date.now() - pollStarted);
+          if (delay > 0) await sleep(delay, signal);
+        }
+        signal?.throwIfAborted();
+        pollStarted = Date.now();
+        const remaining = RELAY_TOTAL_MS - (pollStarted - started);
+        if (remaining <= 0) throw Error("profile_result_timeout");
+        response = await profileFetch(`/${rpcId}/poll`, { ...scope, waitMs: Math.min(PROFILE_WAIT_MS, remaining) }, signal, context, 8 * 1024 * 1024 + 64 * 1024); continue;
       }
       // A refusal that names its browser_profile_* code says so; anything else was not confirmed, and may have run.
       if (!dispatched && ownerStopped(response)) return stoppedAnswer();
@@ -790,9 +814,10 @@ function sleep(ms, signal) {
  * { ok: false, code, text, transport? } where transport marks a network
  * failure (the relay itself is unreachable) as opposed to an honest answer.
  */
-async function relaySend(message, signal, context, pending) {
+async function relaySend(message, signal, context, authority, pending) {
   signal?.throwIfAborted();
-  const authority = profileScopes.get(relayClientId(context));
+  // A later turn may resolve another writer while this one is waiting for
+  // its tools. Keep the frozen authority admitted for this request.
   if (authority) return profileSend(message, signal, context, authority, pending);
   const body = { clientId: relayClientId(context), message, waitMs: RELAY_WAIT_MS, basis: turnBasis(context) };
   if (RELAY.assistantId) body.assistantId = RELAY.assistantId;
@@ -904,7 +929,7 @@ async function ensureRelay(context) {
   const host = profile?.authority ? { online: true, hostLabel: "Managed browser through HOAI" } : await relayHostOnline(context);
   if (host && host.failed) return { relay: null, refusal: host.failed };
   if (!host || !host.online) return { relay: null, refusal: null };
-  const init = await relaySend({ jsonrpc: "2.0", id: `shim-init-${++initSeq}`, method: "initialize", params: initializeParams() }, undefined, context);
+  const init = await relaySend({ jsonrpc: "2.0", id: `shim-init-${++initSeq}`, method: "initialize", params: initializeParams() }, undefined, context, profile?.authority);
   // A profile refusal is said as itself (its code and sentence), never as a connection that could not be set up; a
   // host that is not running (the relay's host_offline, the backend's browser_profile_writer_offline) is offline mode.
   // A browser still busy after its retries is said as itself too: the connection was fine, the browser was busy.
@@ -912,7 +937,7 @@ async function ensureRelay(context) {
   if (!init.ok) return { relay: null, refusal: hostAbsent(init) ? null : init.profile || init.busy ? { code: init.code, profile: true, held: true, text: init.text } : connectRefusal(init) };
   if (init.message && init.message.error) return { relay: null, refusal: connectRefusal({ code: "host_init_error", hostError: init.message.error.message || JSON.stringify(init.message.error) }) };
   if (!init.message) return { relay: null, refusal: null };
-  await relaySend({ jsonrpc: "2.0", method: "notifications/initialized" }, undefined, context).catch(() => {});
+  await relaySend({ jsonrpc: "2.0", method: "notifications/initialized" }, undefined, context, profile?.authority).catch(() => {});
   const relay = { initialized: true, instructions: init.message.result?.instructions || "", hostLabel: host.hostLabel, ...(profile?.authority ? { profileAuthority: profile.authority } : {}) };
   relayConnections.delete(clientId); relayConnections.set(clientId, relay);
   while (relayConnections.size > 32) relayConnections.delete(relayConnections.keys().next().value);
@@ -1065,7 +1090,7 @@ function resolveMode(context = readManagedContext()) {
 
 /** One message to the browser a resolve found: its temporary page's ticket, its managed writer, or the plain relay. */
 async function relayMessage(relay, body, signal, context, pending) {
-  if (!relay.preview) return relaySend(body, signal, context, pending);
+  if (!relay.preview) return relaySend(body, signal, context, relay.profileAuthority, pending);
   // A temporary page has no profile writer. Only the original joined
   // desktop and session can receive the next call.
   const response = await profileFetch("/preview", { assistantId: Number(RELAY.assistantId),
@@ -1160,6 +1185,7 @@ if (MANAGED_CONTEXT_REQUIRED && RELAY) {
     write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
   };
   const look = () => {
+    if (disconnect?.signal.aborted) return;
     if (told.live && told.host === null) return;
     const context = readManagedContext();
     if (!context.valid) {
@@ -1184,7 +1210,13 @@ if (MANAGED_CONTEXT_REQUIRED && RELAY) {
     try {
       const counted = new Set([name]);
       const watcher = fs.watch(folder, { persistent: false }, (_event, changed) => {
-        if (told.host !== null && (!changed || counted.has(String(changed)))) look();
+        if (changed && !counted.has(String(changed))) return;
+        // A client that listed between turns only has status. Notice the signed
+        // turn now so it can learn of Open before the next interval. The same
+        // look still verifies both files and skips turns already being handled.
+        const waiting = listed && told.answered && !told.live && told.tools.length === 1 &&
+          (told.tools[0] === OFFLINE_TOOL || told.tools[0] === PROFILE_REFUSED_TOOL);
+        if (told.host !== null || waiting) look();
       });
       watcher.on("error", () => { watcher.close(); watching.delete(folder); });
       watching.set(folder, counted);
@@ -1211,7 +1243,7 @@ async function deliverCancel(destination, requestId, signal) {
     const response = await profileFetch(`/${destination.rpcId}/cancel`, { assistantId: destination.authority.assistantId, clientId: destination.clientId, authority: destination.authority, waitMs: 0 }, signal, destination.context);
     if (response.status < 200 || response.status >= 300) throw Error("Cancellation refused");
   } else {
-    const response = await relaySend(message, signal, destination.context);
+    const response = await relaySend(message, signal, destination.context, null);
     if (!response.ok) throw new Error("Cancellation refused");
   }
 }
@@ -1225,7 +1257,7 @@ async function deliverCancel(destination, requestId, signal) {
 // hands back its result, and one already withdrawn says so).
 const WITHDRAW_MS = CANCEL_DELIVERY_MS;
 const WITHDRAW_EVERY_MS = 200;
-async function withdrawHeldWait(body, mode, up, context) {
+async function withdrawHeldWait(body, mode, up, context, authority) {
   const own = new AbortController();
   let destination = null;
   let ended = false;
@@ -1234,9 +1266,8 @@ async function withdrawHeldWait(body, mode, up, context) {
       destination = { mode: "local", up: { ...up } };
       return await post(body, up, own.signal);
     }
-    const authority = profileScopes.get(relayClientId(context));
     destination = authority ? { mode: "profile", context, authority, clientId: relayClientId(context), rpcId: null } : { mode: "relay", context };
-    return await relaySend(body, own.signal, context, (rpcId) => { if (destination.mode === "profile") destination.rpcId = rpcId; });
+    return await relaySend(body, own.signal, context, authority, (rpcId) => { if (destination.mode === "profile") destination.rpcId = rpcId; });
   })().catch(() => null).finally(() => { ended = true; });
   const until = Date.now() + WITHDRAW_MS;
   while (!ended && Date.now() < until) {
@@ -1274,6 +1305,16 @@ async function cancelRequest(notification) {
   }
 }
 
+/** The answer of `work`, or a rejection as soon as the request is cancelled. `work` itself is not stopped. */
+function untilCancelled(work, signal) {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 function withTurnNotice(response) {
   const text = "This turn also carried someone else's message. If this does not go through, end your turn and ask your owner to send the request again on its own.";
   if (response.error) return { ...response, error: { ...response.error, message: response.error.message ? response.error.message + "\n" + text : text } };
@@ -1298,7 +1339,9 @@ async function handle(msg, entry) {
   const signal = entry?.controller.signal;
   const resolveRequestMode = async () => {
     signal?.throwIfAborted();
-    const resolved = await (method === "tools/call" ? resolveAndTell(context) : resolveMode(context));
+    // A cancel ends this request's wait, so the requests queued behind it go on. The look itself runs to its end and
+    // still tells the client its list: a first call may wait here for a slow browser's tools.
+    const resolved = await untilCancelled(method === "tools/call" ? resolveAndTell(context) : resolveMode(context), signal);
     signal?.throwIfAborted();
     return resolved;
   };
@@ -1312,7 +1355,7 @@ async function handle(msg, entry) {
   const relayRequest = async (relay, body) => {
     signal?.throwIfAborted();
     if (relay.preview) return relayMessage(relay, body, signal, context);
-    const authority = profileScopes.get(relayClientId(context));
+    const authority = relay.profileAuthority;
     if (entry) entry.destination = authority ? { mode: "profile", context, authority, clientId: relayClientId(context), rpcId: null } : { mode: "relay", context };
     return relayMessage(relay, body, signal, context, rpcId => { if (entry?.destination?.mode === "profile" && entry.destination.authority === authority) entry.destination.rpcId = rpcId; });
   };
@@ -1405,7 +1448,7 @@ async function handle(msg, entry) {
     if (context?.valid !== false && refusesCompositeAction(params?.name, params?.arguments || {})) return reply({ content: [{ type: "text", text: FORM_CLICK_REQUIRED }], isError: true });
     const r = await resolveRequestMode();
     if (r.refusal?.canOpen && params?.name === "hoai_browser_status") {
-      if (ownerStops.has(r.refusal.profileId)) return reply({ content: [{ type: "text", text: `${OWNER_STOPPED}. Ask them before you call hoai_browser_open_session again.` }] });
+      if (ownerStops.has(r.refusal.profileId)) return reply({ content: [{ type: "text", text: OWNER_STOPPED_EARLIER }] });
       return reply({ content: [{ type: "text", text: "browser_profile_restart_review_required: Your browser is closed. Call hoai_browser_open_session to open it." }] });
     }
     // No writer exists for a first open or after an update. Only the
@@ -1433,6 +1476,7 @@ async function handle(msg, entry) {
         return reply({ content: [{ type: "text", text: result.refusal }], isError: true });
       }
       if (started?.status >= 200 && started.status < 300 && result.opened === true) {
+        ownerStops.delete(r.refusal?.profileId); // a temporary browser leaves the profile "stopped" in /resolve
         if (PROFILE_UUID.test(result.preview) && result.profileId === (r.refusal?.profileId || r.relay?.profileId) && PROFILE_UUID.test(result.profileId)) {
           relayConnections.set(relayClientId(context), { initialized: true, preview: result.preview, profileId: result.profileId });
           while (relayConnections.size > 32) relayConnections.delete(relayConnections.keys().next().value);
@@ -1466,7 +1510,7 @@ async function handle(msg, entry) {
     // A held wait the agent cancelled after it reached the desktop is withdrawn there (review F3, withdrawHeldWait).
     const heldCancelled = async (mode, up) => {
       if (!heldGate || !entry?.cancelled || !entry.destination) return false;
-      await withdrawHeldWait({ jsonrpc: "2.0", id: heldWaitId(id, "last"), method, params: ownBrowserCall(params, mode) }, mode, up, context);
+      await withdrawHeldWait({ jsonrpc: "2.0", id: heldWaitId(id, "last"), method, params: ownBrowserCall(params, mode) }, mode, up, context, entry.destination.authority);
       return true;
     };
     if (r.mode === "local") {
@@ -1562,7 +1606,7 @@ rl.on("line", (line) => {
   // A held wait (Ask once and wait) starts in turn but runs beside the queue, so a ping, a status read or another
   // tool is never held behind the owner's answer.
   const beside = msg.method === "tools/call" && msg.params?.name === "hoai_browser_wait_gate" && GATE_WAIT_HOLD_MS > 0;
-  const settled = chain.then(() => { if (!entry?.cancelled) return handle(msg, entry); }).catch((e) => {
+  const settled = chain.then(() => { if (!disconnect?.signal.aborted && !entry?.cancelled) return handle(msg, entry); }).catch((e) => {
     if (hasId && !entry.cancelled) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(e?.message || e) } });
   }).finally(() => {
     if (entry) entry.finished = true;
@@ -1570,4 +1614,14 @@ rl.on("line", (line) => {
   });
   if (!beside) chain = settled;
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => {
+  if (!disconnect) return process.exit(0);
+  // Exiting inside the Windows pipe callback can abort Node while libuv
+  // closes its async handles. Stop admission before aborting local waits.
+  // No queued action, retry, probe or reply can go out after this point.
+  disconnect.abort();
+  clearInterval(probe);
+  for (const entry of requests.values()) entry.controller.abort();
+  // Let the pipe drain naturally. A stuck request cannot keep the helper alive.
+  setTimeout(() => process.exit(0), 250).unref();
+});
