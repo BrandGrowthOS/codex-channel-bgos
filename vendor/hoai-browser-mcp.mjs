@@ -282,7 +282,6 @@ const CONTEXT_REFUSAL = Object.freeze({ valid: false, code: "acting_context_unav
 let mode = "offline"; // offline | local | relay
 let upstream = null; // local: { url, token, sessionId, initialized, instructions }
 const relayConnections = new Map(); // actor/chat/session clientId -> initialized relay
-const profileScopes = new Map(); // verified client -> current exact authority
 const managedNamespaces = new Set(); // No fallback after this process saw a namespace.
 // The last relay tool list each verified client was served. While its managed browser is closed on a desktop app that
 // is reachable, tools/list answers this list (mission 450 goal 2): the agent's own close no longer takes its tools away
@@ -577,7 +576,6 @@ function profileRefusal(code, context) {
 }
 async function discoverProfile(context) {
   if (!PROFILE_DISCOVERY) return null;
-  const clientId = relayClientId(context); profileScopes.delete(clientId);
   try {
     const assistantId = Number(RELAY.assistantId);
     if (!Number.isSafeInteger(assistantId) || assistantId < 1) throw Error("profile_assistant_refused");
@@ -597,7 +595,6 @@ async function discoverProfile(context) {
     if (!["stopped", "staged"].includes(value.state)) ownerStops.delete(value.profileId);
     if (value.state !== "active") return { failed: profileRefusal(PROFILE_STATE_CODE[value.state], context), state: value.state, profileId: value.profileId };
     const authority = profileAuthority(value.authority, actor, assistantId, value.profileId);
-    profileScopes.set(clientId, authority); while (profileScopes.size > 32) profileScopes.delete(profileScopes.keys().next().value);
     return { authority };
   } catch (error) { return { failed: profileRefusal(error?.profileCode || "browser_profile_unavailable", context) }; }
 }
@@ -817,9 +814,10 @@ function sleep(ms, signal) {
  * { ok: false, code, text, transport? } where transport marks a network
  * failure (the relay itself is unreachable) as opposed to an honest answer.
  */
-async function relaySend(message, signal, context, pending) {
+async function relaySend(message, signal, context, authority, pending) {
   signal?.throwIfAborted();
-  const authority = profileScopes.get(relayClientId(context));
+  // A later turn may resolve another writer while this one is waiting for
+  // its tools. Keep the frozen authority admitted for this request.
   if (authority) return profileSend(message, signal, context, authority, pending);
   const body = { clientId: relayClientId(context), message, waitMs: RELAY_WAIT_MS, basis: turnBasis(context) };
   if (RELAY.assistantId) body.assistantId = RELAY.assistantId;
@@ -931,7 +929,7 @@ async function ensureRelay(context) {
   const host = profile?.authority ? { online: true, hostLabel: "Managed browser through HOAI" } : await relayHostOnline(context);
   if (host && host.failed) return { relay: null, refusal: host.failed };
   if (!host || !host.online) return { relay: null, refusal: null };
-  const init = await relaySend({ jsonrpc: "2.0", id: `shim-init-${++initSeq}`, method: "initialize", params: initializeParams() }, undefined, context);
+  const init = await relaySend({ jsonrpc: "2.0", id: `shim-init-${++initSeq}`, method: "initialize", params: initializeParams() }, undefined, context, profile?.authority);
   // A profile refusal is said as itself (its code and sentence), never as a connection that could not be set up; a
   // host that is not running (the relay's host_offline, the backend's browser_profile_writer_offline) is offline mode.
   // A browser still busy after its retries is said as itself too: the connection was fine, the browser was busy.
@@ -939,7 +937,7 @@ async function ensureRelay(context) {
   if (!init.ok) return { relay: null, refusal: hostAbsent(init) ? null : init.profile || init.busy ? { code: init.code, profile: true, held: true, text: init.text } : connectRefusal(init) };
   if (init.message && init.message.error) return { relay: null, refusal: connectRefusal({ code: "host_init_error", hostError: init.message.error.message || JSON.stringify(init.message.error) }) };
   if (!init.message) return { relay: null, refusal: null };
-  await relaySend({ jsonrpc: "2.0", method: "notifications/initialized" }, undefined, context).catch(() => {});
+  await relaySend({ jsonrpc: "2.0", method: "notifications/initialized" }, undefined, context, profile?.authority).catch(() => {});
   const relay = { initialized: true, instructions: init.message.result?.instructions || "", hostLabel: host.hostLabel, ...(profile?.authority ? { profileAuthority: profile.authority } : {}) };
   relayConnections.delete(clientId); relayConnections.set(clientId, relay);
   while (relayConnections.size > 32) relayConnections.delete(relayConnections.keys().next().value);
@@ -1092,7 +1090,7 @@ function resolveMode(context = readManagedContext()) {
 
 /** One message to the browser a resolve found: its temporary page's ticket, its managed writer, or the plain relay. */
 async function relayMessage(relay, body, signal, context, pending) {
-  if (!relay.preview) return relaySend(body, signal, context, pending);
+  if (!relay.preview) return relaySend(body, signal, context, relay.profileAuthority, pending);
   // A temporary page has no profile writer. Only the original joined
   // desktop and session can receive the next call.
   const response = await profileFetch("/preview", { assistantId: Number(RELAY.assistantId),
@@ -1212,7 +1210,13 @@ if (MANAGED_CONTEXT_REQUIRED && RELAY) {
     try {
       const counted = new Set([name]);
       const watcher = fs.watch(folder, { persistent: false }, (_event, changed) => {
-        if (told.host !== null && (!changed || counted.has(String(changed)))) look();
+        if (changed && !counted.has(String(changed))) return;
+        // A client that listed between turns only has status. Notice the signed
+        // turn now so it can learn of Open before the next interval. The same
+        // look still verifies both files and skips turns already being handled.
+        const waiting = listed && told.answered && !told.live && told.tools.length === 1 &&
+          (told.tools[0] === OFFLINE_TOOL || told.tools[0] === PROFILE_REFUSED_TOOL);
+        if (told.host !== null || waiting) look();
       });
       watcher.on("error", () => { watcher.close(); watching.delete(folder); });
       watching.set(folder, counted);
@@ -1239,7 +1243,7 @@ async function deliverCancel(destination, requestId, signal) {
     const response = await profileFetch(`/${destination.rpcId}/cancel`, { assistantId: destination.authority.assistantId, clientId: destination.clientId, authority: destination.authority, waitMs: 0 }, signal, destination.context);
     if (response.status < 200 || response.status >= 300) throw Error("Cancellation refused");
   } else {
-    const response = await relaySend(message, signal, destination.context);
+    const response = await relaySend(message, signal, destination.context, null);
     if (!response.ok) throw new Error("Cancellation refused");
   }
 }
@@ -1253,7 +1257,7 @@ async function deliverCancel(destination, requestId, signal) {
 // hands back its result, and one already withdrawn says so).
 const WITHDRAW_MS = CANCEL_DELIVERY_MS;
 const WITHDRAW_EVERY_MS = 200;
-async function withdrawHeldWait(body, mode, up, context) {
+async function withdrawHeldWait(body, mode, up, context, authority) {
   const own = new AbortController();
   let destination = null;
   let ended = false;
@@ -1262,9 +1266,8 @@ async function withdrawHeldWait(body, mode, up, context) {
       destination = { mode: "local", up: { ...up } };
       return await post(body, up, own.signal);
     }
-    const authority = profileScopes.get(relayClientId(context));
     destination = authority ? { mode: "profile", context, authority, clientId: relayClientId(context), rpcId: null } : { mode: "relay", context };
-    return await relaySend(body, own.signal, context, (rpcId) => { if (destination.mode === "profile") destination.rpcId = rpcId; });
+    return await relaySend(body, own.signal, context, authority, (rpcId) => { if (destination.mode === "profile") destination.rpcId = rpcId; });
   })().catch(() => null).finally(() => { ended = true; });
   const until = Date.now() + WITHDRAW_MS;
   while (!ended && Date.now() < until) {
@@ -1352,7 +1355,7 @@ async function handle(msg, entry) {
   const relayRequest = async (relay, body) => {
     signal?.throwIfAborted();
     if (relay.preview) return relayMessage(relay, body, signal, context);
-    const authority = profileScopes.get(relayClientId(context));
+    const authority = relay.profileAuthority;
     if (entry) entry.destination = authority ? { mode: "profile", context, authority, clientId: relayClientId(context), rpcId: null } : { mode: "relay", context };
     return relayMessage(relay, body, signal, context, rpcId => { if (entry?.destination?.mode === "profile" && entry.destination.authority === authority) entry.destination.rpcId = rpcId; });
   };
@@ -1507,7 +1510,7 @@ async function handle(msg, entry) {
     // A held wait the agent cancelled after it reached the desktop is withdrawn there (review F3, withdrawHeldWait).
     const heldCancelled = async (mode, up) => {
       if (!heldGate || !entry?.cancelled || !entry.destination) return false;
-      await withdrawHeldWait({ jsonrpc: "2.0", id: heldWaitId(id, "last"), method, params: ownBrowserCall(params, mode) }, mode, up, context);
+      await withdrawHeldWait({ jsonrpc: "2.0", id: heldWaitId(id, "last"), method, params: ownBrowserCall(params, mode) }, mode, up, context, entry.destination.authority);
       return true;
     };
     if (r.mode === "local") {
