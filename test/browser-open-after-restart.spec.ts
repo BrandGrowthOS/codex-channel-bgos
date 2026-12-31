@@ -440,7 +440,9 @@ test('a recipient on a route of their own never reaches the owner\'s open, also 
 // The owner pressed Stop, then the computer restarted. /resolve says only "stopped", so the agent is offered the open
 // tool and its one open is refused with the owner's Stop. From then on the status says the owner stopped it instead of
 // telling it to open, until the browser is seen open again.
-test('after an owner Stop and a restart: one open is refused, then the status says the owner stopped it', async t => {
+const STOP_HISTORY = 'Your owner had stopped this browser when you tried to open it. If they have let you browse since, call hoai_browser_open_session once; if not, ask them first.'
+
+test('after an owner Stop and a restart, only one open reaches the desktop and status remembers the refusal', async t => {
   const f = await listedBeforeAnyTurn(t, 'stopped', { probeMs: NO_PROBE })
   f.state.stopped = true
   f.turn(true)
@@ -449,11 +451,10 @@ test('after an owner Stop and a restart: one open is refused, then the status sa
   const refused = await call(f, 'hoai_browser_open_session')
   assert.equal(refused.result?.isError, true)
   assert.equal(text(refused), 'Your owner stopped this browser; they can open it again from the pane')
-  const stopped = 'Your owner stopped this browser; they can open it again from the pane. Ask them before you call hoai_browser_open_session again.'
   for (let n = 0; n < 3; n++) {
     f.turn(false); f.turn(true)
     await wait(1_300)
-    assert.equal(text(await call(f, 'hoai_browser_status')), stopped)
+    assert.equal(text(await call(f, 'hoai_browser_status')), STOP_HISTORY)
   }
   assert.equal(opens(f).length, 1, 'only the agent\'s own one call reached the open')
   assert.equal(f.listChanged(), 1, 'no further notices')
@@ -462,6 +463,20 @@ test('after an owner Stop and a restart: one open is refused, then the status sa
   await call(f, 'hoai_browser_status')
   f.state.writer = 'stopped'
   assert.match(text(await call(f, 'hoai_browser_status')), /Call hoai_browser_open_session to open it/)
+})
+
+test('when the owner lifts Stop and leaves the browser closed, status stays passive and one explicit open succeeds', async t => {
+  const f = await listedBeforeAnyTurn(t, 'stopped', { probeMs: NO_PROBE })
+  f.state.stopped = true
+  f.turn(true)
+  await until(() => f.listChanged() > 0, SOON_MS)
+  assert.equal((await call(f, 'hoai_browser_open_session')).result?.isError, true)
+  f.state.stopped = false
+  f.turn(false); f.turn(true)
+  assert.equal(text(await call(f, 'hoai_browser_status')), STOP_HISTORY)
+  assert.equal(opens(f).length, 1)
+  assert.equal(text(await call(f, 'hoai_browser_open_session')), 'Your browser is open. Use browser_tabs to see your pages.')
+  assert.equal(opens(f).length, 2)
 })
 
 // A recipient's browser that keeps the owner's tool names and writes only its own words, and a listing made in a
