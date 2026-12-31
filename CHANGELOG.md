@@ -3,6 +3,11 @@
 Changes to the package, newest first, in plain words. This list starts at
 0.21.10; for earlier versions see the commit history.
 
+## 0.21.11
+
+- The browser returns a ready response without waiting for the next polling
+  interval. You can cancel a pending action or tool list.
+
 ## 0.21.10
 
 - Browser helper updated. Nothing changes in how you use your agent.
