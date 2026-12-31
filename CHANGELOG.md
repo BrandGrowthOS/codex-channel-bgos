@@ -7,6 +7,9 @@ Changes to the package, newest first, in plain words. This list starts at
 
 - The browser returns a ready response without waiting for the next polling
   interval. You can cancel a pending action or tool list.
+- A paired agent can open its own browser from a signed turn, including the
+  first turn after a restart. An owner Stop still holds.
+- On Windows the browser helper can exit cleanly after the client closes.
 
 ## 0.21.10
 

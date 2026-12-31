@@ -1,14 +1,14 @@
 {
   "file": "vendor/hoai-browser-mcp.mjs",
   "source": "BGOS: frontend/electron-app/agent-browser/shim/hoai-browser-mcp.mjs",
-  "sha256": "8a9d735f67e9edc81a7d509101eaec3ba90c3d40d604ff0c39b092ea5998c497",
+  "sha256": "2a44ea4b0a897e8dc2036f29e0633eaf1e0b3e497a4e4a4e92d5a3a636fd176b",
   "vendoredAt": "2026-12-31",
-  "why": "Collect a ready browser response immediately. Keep cancellation available while a tool list or page action is pending.",
+  "why": "End the helper cleanly on Windows after the client disconnects. Collect a ready browser response immediately. Keep cancellation available while a tool list or page action is pending.",
   "howToUpdate": "docs/vendoring-the-hoai-browser-shim.md",
   "pluginRepository": "BrandGrowthOS/bgos-claude-plugin",
-  "pluginRef": "7bdea5bd15fc7ce09ac0ca9e782a07215246dfc9",
+  "pluginRef": "f0fb664d8b30f22b0cf33d739457eef0a8dde63a",
   "pluginPath": "bin/hoai-browser-mcp.mjs",
   "crossTreeCheck": "HOAI_BROWSER_SHIM_SOURCE=<path to the BGOS shim> npx vitest run test/browser-shim-vendor.spec.ts",
   "alsoVendoredBy": "The plugin ships the same bytes from the same source commit.",
-  "sourceCommit": "a243c2ed0ee477e0be094b89bcbf6f011a5550c2"
+  "sourceCommit": "f67ff810c58433b479f389af44e1f9956c56b0e1"
 }

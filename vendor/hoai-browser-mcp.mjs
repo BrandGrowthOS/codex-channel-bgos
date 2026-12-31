@@ -401,7 +401,16 @@ function readDiscovery() {
   return null;
 }
 
+// Include probes, redirects and background discovery, which can outlive
+// the request that started them. Older Node versions keep immediate exit.
+const disconnect = process.platform === "win32" && typeof AbortSignal.any === "function" ? new AbortController() : null;
+function untilDisconnect(signal) {
+  if (!disconnect) return signal;
+  disconnect.signal.throwIfAborted();
+  return signal ? AbortSignal.any([signal, disconnect.signal]) : disconnect.signal;
+}
 function write(msg) {
+  if (disconnect?.signal.aborted) return;
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
@@ -463,7 +472,7 @@ function tellListChange(tools, { live, exact, context }) {
 async function post(body, { url, token, sessionId }, signal) {
   const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` };
   if (sessionId) headers["mcp-session-id"] = sessionId;
-  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: untilDisconnect(signal) });
   const sid = res.headers.get("mcp-session-id");
   const ctype = res.headers.get("content-type") || "";
   let payload = null;
@@ -521,7 +530,7 @@ async function ensureLocal(doc) {
 async function relayFetch(method, pathname, body, signal, context) {
   const headers = { Accept: "application/json", ...RELAY.headers, ...context?.headers };
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(RELAY.backendUrl + pathname, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
+  const res = await fetch(RELAY.backendUrl + pathname, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: untilDisconnect(signal) });
   let payload = null;
   const text = await res.text();
   if (text) {
@@ -554,7 +563,7 @@ async function profileFetch(route, body, signal, context, maximum = 64 * 1024) {
   let reader;
   try {
     const response = await fetch(new URL(PROFILE_PATH + route, base.origin), { method: "POST", headers: { Accept: "application/json", "Accept-Encoding": "identity", "Content-Type": "application/json", "X-BGOS-Pairing": pairing, ...(acting ? { "X-BGOS-Acting-User": acting } : {}) },
-      body: JSON.stringify(body), signal: controller.signal, redirect: "error", credentials: "omit", cache: "no-store" });
+      body: JSON.stringify(body), signal: untilDisconnect(controller.signal), redirect: "error", credentials: "omit", cache: "no-store" });
     reader = response.body.getReader(); const chunks = []; let length = 0;
     for (;;) { const { value, done } = await reader.read(); if (done) break; if ((length += value.byteLength) > maximum) { await reader.cancel(); throw Error("profile_response_too_large"); } chunks.push(value); }
     const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
@@ -1178,6 +1187,7 @@ if (MANAGED_CONTEXT_REQUIRED && RELAY) {
     write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
   };
   const look = () => {
+    if (disconnect?.signal.aborted) return;
     if (told.live && told.host === null) return;
     const context = readManagedContext();
     if (!context.valid) {
@@ -1593,7 +1603,7 @@ rl.on("line", (line) => {
   // A held wait (Ask once and wait) starts in turn but runs beside the queue, so a ping, a status read or another
   // tool is never held behind the owner's answer.
   const beside = msg.method === "tools/call" && msg.params?.name === "hoai_browser_wait_gate" && GATE_WAIT_HOLD_MS > 0;
-  const settled = chain.then(() => { if (!entry?.cancelled) return handle(msg, entry); }).catch((e) => {
+  const settled = chain.then(() => { if (!disconnect?.signal.aborted && !entry?.cancelled) return handle(msg, entry); }).catch((e) => {
     if (hasId && !entry.cancelled) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(e?.message || e) } });
   }).finally(() => {
     if (entry) entry.finished = true;
@@ -1601,4 +1611,14 @@ rl.on("line", (line) => {
   });
   if (!beside) chain = settled;
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => {
+  if (!disconnect) return process.exit(0);
+  // Exiting inside the Windows pipe callback can abort Node while libuv
+  // closes its async handles. Stop admission before aborting local waits.
+  // No queued action, retry, probe or reply can go out after this point.
+  disconnect.abort();
+  clearInterval(probe);
+  for (const entry of requests.values()) entry.controller.abort();
+  // Let the pipe drain naturally. A stuck request cannot keep the helper alive.
+  setTimeout(() => process.exit(0), 250).unref();
+});
