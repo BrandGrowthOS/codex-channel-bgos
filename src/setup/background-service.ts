@@ -23,6 +23,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { lock } from "proper-lockfile";
 
+import { CLOSE_GRACE_MS } from "../app-server.js";
 import { requestStopIfIdle } from "../child-control.js";
 import { getPackageVersion } from "../version.js";
 import {
@@ -204,7 +205,7 @@ export async function stopService(home: string): Promise<void> {
     if (!response.ok)
       throw new Error("The background agent did not accept the restart.");
     // The response precedes shutdown. Do not race the old instance's lock.
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + SERVICE_STOP_WAIT_MS;
     while (Date.now() < deadline) {
       try {
         if (
@@ -603,8 +604,23 @@ export async function closeSupervisor<C>(deps: {
   deps.exit();
 }
 
-/** End a child: graceful first, forced after 5 s, settled within 7 s. */
-async function terminateChild(target: ChildProcess): Promise<void> {
+/**
+ * The waits of a stop, each one longer than the one inside it. The daemon
+ * gives Codex CLOSE_GRACE_MS before it ends it hard; a daemon ended before
+ * that would leave a Codex that ignored the first stop running, so the
+ * supervisor gives the daemon longer, and a Repair gives the supervisor
+ * longer still. All three are limits: a process that exits costs no wait.
+ */
+export const CHILD_FORCE_STOP_MS = CLOSE_GRACE_MS + 3_000;
+export const CHILD_STOP_DEADLINE_MS = CHILD_FORCE_STOP_MS + 2_000;
+export const SERVICE_STOP_WAIT_MS = CHILD_STOP_DEADLINE_MS + 5_000;
+
+/**
+ * End the daemon: graceful first, forced after CHILD_FORCE_STOP_MS, settled
+ * within CHILD_STOP_DEADLINE_MS. On Windows its whole process tree at once,
+ * Codex included.
+ */
+export async function terminateChild(target: ChildProcess): Promise<void> {
   if (target.exitCode !== null || target.signalCode !== null) return;
   if (process.platform === "win32") {
     if (target.pid)
@@ -623,8 +639,8 @@ async function terminateChild(target: ChildProcess): Promise<void> {
     const force = setTimeout(() => {
       if (target.exitCode === null && target.signalCode === null)
         target.kill("SIGKILL");
-    }, 5000);
-    const deadline = setTimeout(done, 7000);
+    }, CHILD_FORCE_STOP_MS);
+    const deadline = setTimeout(done, CHILD_STOP_DEADLINE_MS);
     target.once("exit", done);
     target.kill("SIGTERM");
   });

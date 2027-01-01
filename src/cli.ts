@@ -36,7 +36,7 @@ import {
   validateSettings,
 } from "./setup/settings.js";
 import { BgosApi } from "./bgos-api.js";
-import { AppServer, codexEnvironment } from "./app-server.js";
+import { AppServer, codexEnvironment, exitOnceClosed } from "./app-server.js";
 import { setupAgent, progress } from "./setup/setup-agent.js";
 import {
   supervise,
@@ -76,6 +76,7 @@ async function resolveAuth(): Promise<AuthResolution> {
       env: codexEnvironment(),
       command: process.env.CODEX_BGOS_EXECUTABLE,
     });
+    const release = exitOnceClosed(server);
     try {
       await server.start();
       hasLogin = Boolean(
@@ -83,7 +84,8 @@ async function resolveAuth(): Promise<AuthResolution> {
       );
     } catch {
     } finally {
-      server.close();
+      await server.close();
+      release();
     }
   }
   return resolveAuthMode({

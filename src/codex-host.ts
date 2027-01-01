@@ -1716,10 +1716,11 @@ export class CodexHost {
       throw new Error(friendlyCodexError(error));
     }
   }
-  close(): void {
+  /** Settles once the runtime is gone (AppServer.close). */
+  close(): Promise<void> {
     for (const scope of this.browserContexts.values()) scope.dispose();
     this.browserContexts.clear();
-    this.server.close();
+    return this.server.close();
   }
   /** No disk or envelope owner fallback for native private tools in a goal. */
   privateActorForChat(chatId: number): string | null {
