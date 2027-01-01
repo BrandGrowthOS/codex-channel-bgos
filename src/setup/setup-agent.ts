@@ -1,6 +1,11 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { AppServer, codexEnvironment, codexExecutable } from "../app-server.js";
+import {
+  AppServer,
+  codexEnvironment,
+  codexExecutable,
+  exitOnceClosed,
+} from "../app-server.js";
 import { pairBgos } from "../pair-cli.js";
 import { BgosApi } from "../bgos-api.js";
 import {
@@ -44,12 +49,7 @@ export async function setupAgent(): Promise<void> {
       env: codexEnvironment(),
       command: settings.executable,
     });
-    const close = () => {
-      server.close();
-      process.exit(130);
-    };
-    process.once("SIGTERM", close);
-    process.once("SIGINT", close);
+    const release = exitOnceClosed(server);
     try {
       await server.start();
       const account = await server.request("account/read", {
@@ -90,9 +90,8 @@ export async function setupAgent(): Promise<void> {
       await server.request("model/list", {});
       await verifyModel(server, settings.model);
     } finally {
-      server.close();
-      process.off("SIGTERM", close);
-      process.off("SIGINT", close);
+      await server.close();
+      release();
     }
   }
   saveSettings(home, settings);

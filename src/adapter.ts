@@ -868,6 +868,17 @@ export class CodexAdapter {
 
   async start(): Promise<void> {
     if (this.started) return;
+    try {
+      await this.startServices();
+    } catch (error) {
+      // The caller exits on this, which would leave a Codex that ignores the
+      // first stop behind.
+      await this.host.close();
+      throw error;
+    }
+  }
+
+  private async startServices(): Promise<void> {
     await this.host.preflight();
     this.started = true;
 
@@ -1050,43 +1061,53 @@ export class CodexAdapter {
     return this.host.backgroundTerminalCount();
   }
 
+  /**
+   * Resolves only once Codex is gone, because the caller exits next and only
+   * this process can still end it. Codex is told to stop midway, so its wait
+   * runs beside the rest; the close at the end waits for that one. It is also
+   * the only close when the stop lands while the daemon still starts.
+   */
   async stop(): Promise<void> {
-    this.nativeCommands.close();
-    if (!this.started) return;
-    this.started = false;
-    this.clearSessionReportRetries();
-    this.stopPollLoop();
-    if (this.spoolTimer !== null) {
-      clearInterval(this.spoolTimer);
-      this.spoolTimer = null;
-    }
-    if (this.identityRetryTimer !== null) {
-      clearTimeout(this.identityRetryTimer);
-      this.identityRetryTimer = null;
-    }
-    this.stopSecretsWatch();
-    this.meetings.stop();
-    for (const controller of this.voiceTasks.values()) controller.abort();
-    // Tagged, so the unwind fails the plan's mission with the shutdown's own
-    // words; a mission a Stop already paused is left paused by dispose.
-    for (const controllers of this.turnControllers.values())
-      for (const controller of controllers) abortWith(controller, "shutdown");
-    this.host.close();
-    this.heartbeat.stop();
-    this.ws.disconnect();
-    this.toolProgress.dispose();
-    this.missionControl.dispose();
-    // Forgets every goal and closes NOTHING: a thread goal lives in the
-    // runtime's own store and keeps going without this daemon, so the mission
-    // behind it is still true when the daemon comes back.
-    this.goalLane.dispose();
-    this.usageLimit?.dispose();
-    await this.missionLane.dispose();
-    await this.stepsLane?.dispose();
     try {
-      await this.commandsSync.flushAll();
-    } catch {
-      /* best-effort on shutdown */
+      this.nativeCommands.close();
+      if (!this.started) return;
+      this.started = false;
+      this.clearSessionReportRetries();
+      this.stopPollLoop();
+      if (this.spoolTimer !== null) {
+        clearInterval(this.spoolTimer);
+        this.spoolTimer = null;
+      }
+      if (this.identityRetryTimer !== null) {
+        clearTimeout(this.identityRetryTimer);
+        this.identityRetryTimer = null;
+      }
+      this.stopSecretsWatch();
+      this.meetings.stop();
+      for (const controller of this.voiceTasks.values()) controller.abort();
+      // Tagged, so the unwind fails the plan's mission with the shutdown's own
+      // words; a mission a Stop already paused is left paused by dispose.
+      for (const controllers of this.turnControllers.values())
+        for (const controller of controllers) abortWith(controller, "shutdown");
+      void this.host.close();
+      this.heartbeat.stop();
+      this.ws.disconnect();
+      this.toolProgress.dispose();
+      this.missionControl.dispose();
+      // Forgets every goal and closes NOTHING: a thread goal lives in the
+      // runtime's own store and keeps going without this daemon, so the mission
+      // behind it is still true when the daemon comes back.
+      this.goalLane.dispose();
+      this.usageLimit?.dispose();
+      await this.missionLane.dispose();
+      await this.stepsLane?.dispose();
+      try {
+        await this.commandsSync.flushAll();
+      } catch {
+        /* best-effort on shutdown */
+      }
+    } finally {
+      await this.host.close();
     }
   }
 
@@ -3483,7 +3504,8 @@ export class CodexAdapter {
     for (const controller of this.voiceTasks.values()) controller.abort();
     this.meetings.stop();
     this.nativeCommands.close();
-    this.host.close();
+    // Not awaited: this process stays up, so Codex is ended in the background.
+    void this.host.close();
     this.clearSessionReportRetries();
     const code = reason === "rotated" ? "token_rotated" : "pairing_revoked";
     this.stopPollLoop();

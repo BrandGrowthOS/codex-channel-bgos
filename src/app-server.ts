@@ -146,8 +146,67 @@ export function codexEnvironment(apiKey?: string): Record<string, string> {
   return env;
 }
 
+/** How long a runtime told to stop may take before it is ended hard. */
+export const CLOSE_GRACE_MS = 5_000;
+
+/**
+ * End one runtime this client started: ask, wait up to CLOSE_GRACE_MS, then
+ * end it hard. Resolves only once the process is gone, which for a runtime
+ * that exits when asked is as soon as it does.
+ *
+ * Only ever this child, by the pid the spawn gave, and only while it has not
+ * exited, so the pid cannot be somebody else's by then. Never a pid of 1 or
+ * less: to `kill`, 0 and -1 mean "this group" and "everything".
+ *
+ * Windows has no signals. There both the first stop and the hard one are
+ * TerminateProcess, which a process cannot ignore, so the first one ends it
+ * and the wait is only for the exit to be reported.
+ */
+function endChild(child: ChildProcessWithoutNullStreams): Promise<void> {
+  const { pid } = child;
+  const gone = () => child.exitCode !== null || child.signalCode !== null;
+  if (pid === undefined || pid <= 1 || gone()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (gone()) return;
+      // The group too, when the child leads one: a group numbered `pid` can
+      // only be one this child made. The usual child shares our group, no
+      // group has its number, and the call fails without reaching anyone.
+      if (process.platform !== "win32")
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {}
+      child.kill("SIGKILL");
+    }, CLOSE_GRACE_MS);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    child.stdin.end();
+    child.kill();
+  });
+}
+
+/**
+ * For a command that runs `server` for a moment: told to stop, end the
+ * runtime first and exit then. Asked again meanwhile, it still waits, since
+ * exiting early would leave a runtime that ignored the stop behind. Returns
+ * what takes the handlers off again.
+ */
+export function exitOnceClosed(server: AppServer): () => void {
+  const stop = () => void server.close().then(() => process.exit(130));
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  return () => {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  };
+}
+
 export class AppServer extends EventEmitter {
   private child: ChildProcessWithoutNullStreams | null = null;
+  /** Settles once every child closed so far is gone. */
+  private ending: Promise<void> = Promise.resolve();
   private nextId = 0;
   private pending = new Map<
     number,
@@ -177,8 +236,9 @@ export class AppServer extends EventEmitter {
 
   start(): Promise<void> {
     if (this.boot) return this.boot;
-    this.boot = this.startInternal().catch((error) => {
-      this.close();
+    this.boot = this.startInternal().catch(async (error) => {
+      // Before the caller hears of it: it may exit this process on the error.
+      await this.close();
       throw error;
     });
     return this.boot;
@@ -205,7 +265,11 @@ export class AppServer extends EventEmitter {
     child.stderr.on("data", (chunk: Buffer) => {
       this.stderr = (this.stderr + chunk.toString()).slice(-2000);
     });
-    child.on("error", (error) => this.fail(error));
+    // Only while it is the current child: a stop that fails on one already
+    // closed is reported here too, and must not fail its successor's requests.
+    child.on("error", (error) => {
+      if (this.child === child) this.fail(error);
+    });
     child.stdin.on("error", (error) => {
       if (this.child === child) this.fail(error);
     });
@@ -408,12 +472,18 @@ export class AppServer extends EventEmitter {
     this.pending.clear();
     this.emit("closed", error);
   }
-  close(): void {
+  /**
+   * Disconnect at once and end the runtime (endChild). The promise settles
+   * once it is gone, and never rejects. Closing again meanwhile is safe and
+   * waits for the same end; a start() meanwhile gets a new runtime.
+   */
+  close(): Promise<void> {
     const child = this.child;
     this.child = null;
     this.boot = null;
+    if (child)
+      this.ending = Promise.all([this.ending, endChild(child)]).then(() => {});
     this.fail(new Error("Codex connection closed."));
-    child?.stdin.end();
-    child?.kill();
+    return this.ending;
   }
 }
